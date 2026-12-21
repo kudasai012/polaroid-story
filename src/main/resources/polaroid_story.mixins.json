@@ -2,6 +2,6 @@
   "required": true,
   "package": "ru.polaroid.story.mixin",
   "compatibilityLevel": "JAVA_21",
-  "mixins": ["PlayerPocketInventoryMixin", "PlayerScreenHandlerPocketMixin", "ScreenHandlerInvoker"],
+  "mixins": ["PlayerPocketInventoryMixin", "PlayerScreenHandlerPocketMixin", "ScreenHandlerInvoker", "ServerPlayerPocketMixin"],
   "injectors": { "defaultRequire": 1 }
 }

@@ -2,7 +2,9 @@ package ru.polaroid.story.mixin;
 
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.inventory.SimpleInventory;
+import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NbtCompound;
+import net.minecraft.world.GameRules;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -28,8 +30,25 @@ public abstract class PlayerPocketInventoryMixin implements PocketInventoryAcces
 
     @Inject(method = "readCustomDataFromNbt", at = @At("TAIL"))
     private void polaroid$loadPockets(NbtCompound nbt, CallbackInfo ci) {
-        if (!nbt.contains(POCKETS_NBT)) return;
         PlayerEntity player = (PlayerEntity) (Object) this;
+        polaroid$pockets.clear();
+        if (!nbt.contains(POCKETS_NBT)) return;
         polaroid$pockets.readNbtList(nbt.getList(POCKETS_NBT, 10), player.getWorld().getRegistryManager());
+    }
+
+    @Inject(method = "dropInventory", at = @At("TAIL"))
+    private void polaroid$dropPockets(CallbackInfo ci) {
+        PlayerEntity player = (PlayerEntity) (Object) this;
+        // PlayerEntity.dropInventory keeps everything when keepInventory is on;
+        // mirror that so pocket items are neither lost nor duplicated on respawn.
+        if (player.getWorld().getGameRules().getBoolean(GameRules.KEEP_INVENTORY)) return;
+        if (player.isSpectator()) return;
+        for (int i = 0; i < polaroid$pockets.size(); i++) {
+            ItemStack stack = polaroid$pockets.getStack(i);
+            if (!stack.isEmpty()) {
+                player.dropItem(stack.copy(), true, false);
+            }
+        }
+        polaroid$pockets.clear();
     }
 }
