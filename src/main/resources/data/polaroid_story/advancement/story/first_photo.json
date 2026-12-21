@@ -1,0 +1,16 @@
+{
+  "parent": "minecraft:root",
+  "display": {
+    "icon": { "id": "polaroid_story:camera" },
+    "title": { "translate": "advancement.polaroid_story.first_photo.title" },
+    "description": { "translate": "advancement.polaroid_story.first_photo.description" },
+    "frame": "task",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": false
+  },
+  "criteria": {
+    "first_photo": { "trigger": "minecraft:impossible" }
+  },
+  "requirements": [["first_photo"]]
+}

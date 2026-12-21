@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "id": "polaroid_story",
+  "version": "${version}",
+  "name": "Polaroid Story — Мы друзья?",
+  "description": "Совместный фотоальбом и первый сюжетный эпизод с мгновенной камерой.",
+  "authors": [
+    "Arena.ai Agent Mode"
+  ],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "ru.polaroid.story.PolaroidStoryMod"
+    ],
+    "client": [
+      "ru.polaroid.story.client.PolaroidStoryClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.14",
+    "minecraft": "~1.21.1",
+    "java": ">=21",
+    "fabric-api": "*"
+  },
+  "mixins": [
+    "polaroid_story.mixins.json",
+    {
+      "config": "polaroid_story.client.mixins.json",
+      "environment": "client"
+    }
+  ],
+  "icon": "assets/polaroid_story/icon.png"
+}

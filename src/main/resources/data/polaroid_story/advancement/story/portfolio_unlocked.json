@@ -1,0 +1,16 @@
+{
+  "parent": "minecraft:root",
+  "display": {
+    "icon": { "id": "polaroid_story:album" },
+    "title": { "translate": "advancement.polaroid_story.portfolio.title" },
+    "description": { "translate": "advancement.polaroid_story.portfolio.description" },
+    "frame": "goal",
+    "show_toast": true,
+    "announce_to_chat": false,
+    "hidden": false
+  },
+  "criteria": {
+    "unlock": { "trigger": "minecraft:impossible" }
+  },
+  "requirements": [["unlock"]]
+}

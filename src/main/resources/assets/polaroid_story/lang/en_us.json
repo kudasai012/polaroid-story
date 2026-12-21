@@ -1,0 +1,10 @@
+{
+  "item.polaroid_story.camera": "Instant Print Camera",
+  "item.polaroid_story.album": "Shared Photo Album",
+  "key.polaroid_story.album": "Open photo album",
+  "category.polaroid_story": "Polaroid Story",
+  "advancement.polaroid_story.first_photo.title": "Are We Friends?",
+  "advancement.polaroid_story.first_photo.description": "Your first shared photograph begins the story.",
+  "advancement.polaroid_story.portfolio.title": "Personal Portfolio",
+  "advancement.polaroid_story.portfolio.description": "Unlock a place for your private photographs."
+}

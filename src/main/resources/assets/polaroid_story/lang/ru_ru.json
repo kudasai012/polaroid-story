@@ -1,0 +1,10 @@
+{
+  "item.polaroid_story.camera": "Фотоаппарат моментальной печати",
+  "item.polaroid_story.album": "Общий фотоальбом",
+  "key.polaroid_story.album": "Открыть фотоальбом",
+  "category.polaroid_story": "Polaroid Story",
+  "advancement.polaroid_story.first_photo.title": "Мы друзья?",
+  "advancement.polaroid_story.first_photo.description": "Первый общий снимок начинает вашу историю.",
+  "advancement.polaroid_story.portfolio.title": "Личное портфолио",
+  "advancement.polaroid_story.portfolio.description": "Откройте место для личных фотографий."
+}

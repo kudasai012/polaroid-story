@@ -1,0 +1,84 @@
+package ru.polaroid.story.client;
+
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.fabricmc.fabric.api.event.player.UseItemCallback;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.util.InputUtil;
+import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.util.TypedActionResult;
+import org.lwjgl.glfw.GLFW;
+import ru.polaroid.story.ModItems;
+import ru.polaroid.story.PolaroidStoryMod;
+import ru.polaroid.story.network.PolaroidPackets;
+
+public final class PolaroidStoryClient implements ClientModInitializer {
+    private static KeyBinding albumKey;
+
+    public static String albumKeyLabel() {
+        if (albumKey == null) return "B";
+        String translation = albumKey.getBoundKeyTranslationKey();
+        int separator = translation.lastIndexOf('.');
+        String key = separator >= 0 ? translation.substring(separator + 1) : translation;
+        return key.toUpperCase(java.util.Locale.ROOT);
+    }
+
+    @Override
+    public void onInitializeClient() {
+        CameraWorldModel.register();
+        // Deliberately no capture key binding: RMB opens the selfie viewfinder,
+        // Esc closes it, and R remains an unbound ordinary keyboard key.
+        albumKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.polaroid_story.album", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_B, "category.polaroid_story"));
+
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            while (albumKey.wasPressed()) PhotoClient.openAlbum();
+            PhotoClient.tick(client);
+            PreviewClient.tick(client);
+        });
+
+        UseItemCallback.EVENT.register((player, world, hand) -> {
+            ItemStack stack = player.getStackInHand(hand);
+            MinecraftClient client = MinecraftClient.getInstance();
+            if (world.isClient && player == client.player) {
+                if (stack.isOf(ModItems.CAMERA)) PhotoClient.startCapture(hand);
+                else if (stack.isOf(ModItems.ALBUM)) PhotoClient.openAlbum();
+            }
+            return TypedActionResult.pass(stack);
+        });
+
+        ClientPlayNetworking.registerGlobalReceiver(PolaroidPackets.S2C.ID, (packet, context) -> {
+            NbtCompound data = packet.data();
+            switch (packet.action()) {
+                case "album" -> AlbumClient.receiveAlbum(data);
+                case "chunk" -> AlbumClient.receiveChunk(data);
+                case "pose" -> PhotoClient.receivePose(data);
+                case "preview_state" -> PreviewClient.receiveState(data);
+                case "preview" -> PreviewClient.receiveChunk(data);
+                case "accepted" -> PhotoClient.accepted(data.getUuid("id"));
+                case "reject" -> PhotoClient.rejected(data.containsUuid("id") ? data.getUuid("id") : null,
+                        data.getString("reason"));
+                case "stored" -> PhotoClient.stored(data);
+                case "reveal" -> PhotoClient.revealToClient(data.getUuid("id"));
+                case "portfolio_state" -> AlbumClient.setPortfolioUnlocked(data.getBoolean("unlocked"));
+                case "achievement" -> FriendAchievementClient.receive(data);
+                case "story_camera_pickup" -> MinecraftClient.getInstance().execute(() ->
+                        MinecraftClient.getInstance().gameRenderer.showFloatingItem(new ItemStack(ModItems.CAMERA)));
+                default -> PolaroidStoryMod.LOGGER.warn("Unknown client action: {}", packet.action());
+            }
+        });
+
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            FriendAchievementClient.clear();
+            PhotoClient.clear();
+            PreviewClient.clear();
+            CapturePresentationClient.clear();
+            AlbumClient.clear();
+        });
+    }
+}
