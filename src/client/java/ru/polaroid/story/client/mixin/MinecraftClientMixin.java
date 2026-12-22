@@ -10,6 +10,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import ru.polaroid.story.client.PhotoClient;
 import ru.polaroid.story.client.CapturePresentationClient;
+import ru.polaroid.story.client.StoryCutsceneClient;
 
 @Mixin(MinecraftClient.class)
 public abstract class MinecraftClientMixin {
@@ -19,12 +20,15 @@ public abstract class MinecraftClientMixin {
             CapturePresentationClient.showStatus("Инвентарь недоступен в режиме камеры", 0xFFFFD47A);
             ci.cancel();
         }
+        if (screen != null && StoryCutsceneClient.isActive()) {
+            ci.cancel();
+        }
     }
 
     @Inject(method = "isPaused", at = @At("HEAD"), cancellable = true)
     private void polaroid$neverPauseCameraWorld(CallbackInfoReturnable<Boolean> cir) {
         MinecraftClient client = (MinecraftClient) (Object) this;
-        if (PhotoClient.isViewfinderActive() && client.currentScreen != null) {
+        if ((PhotoClient.isViewfinderActive() && client.currentScreen != null) || StoryCutsceneClient.isActive()) {
             cir.setReturnValue(false);
         }
     }
@@ -32,6 +36,11 @@ public abstract class MinecraftClientMixin {
     @Inject(method = "handleInputEvents", at = @At("HEAD"), cancellable = true)
     private void polaroid$handleViewfinderInput(CallbackInfo ci) {
         MinecraftClient client = (MinecraftClient) (Object) this;
+        if (StoryCutsceneClient.isActive()) {
+            // Drain all normal gameplay inputs during the cinematic.
+            ci.cancel();
+            return;
+        }
         if (PhotoClient.handleInput(client)) ci.cancel();
     }
 }

@@ -6,10 +6,14 @@ import net.fabricmc.fabric.api.entity.event.v1.ServerEntityWorldChangeEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.fabric.api.event.player.AttackBlockCallback;
 import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
+import net.minecraft.block.StairsBlock;
+import net.minecraft.block.enums.BlockHalf;
+import net.minecraft.util.math.Direction;
 import net.minecraft.entity.ItemEntity;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.inventory.SimpleInventory;
@@ -33,9 +37,6 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
-import net.minecraft.world.RaycastContext;
-import net.minecraft.util.hit.BlockHitResult;
-import net.minecraft.util.hit.HitResult;
 import net.minecraft.world.Heightmap;
 import net.minecraft.world.World;
 import org.joml.Vector3f;
@@ -54,16 +55,18 @@ import java.util.UUID;
 public final class StoryCampaign {
     private static final String ARTIFACT_NAME = "Камера начала истории";
     private static final int COUNTDOWN_TICKS = 60;
-    /** ~80 seconds of descent; the artifact follows an exact scripted line. */
-    private static final int FLIGHT_DURATION_TICKS = 1600;
+    /** ~25 seconds of descent; visible, but not painfully long. */
+    private static final int FLIGHT_DURATION_TICKS = 500; // 25 seconds
+    /** Radius of the hole the meteor burns through mountains and tall trees. */
+    private static final double FLIGHT_TUNNEL_RADIUS = 1.65;
     private static final ChunkTicketType<ChunkPos> METEOR_TICKET = ChunkTicketType.create(
             "polaroid_story_meteor", Comparator.comparingLong(ChunkPos::toLong));
-    // Sky dust after impact: full cloud while the viewer is far away, fading out
-    // and settling down toward the crater as the viewer gets close.
-    private static final double SKY_DUST_NEAR = 70.0;
-    private static final double SKY_DUST_FAR = 650.0;
-    private static final double SKY_DUST_MAX_DISTANCE = 2000.0;
-    // Bright green aura around the landed camera object.
+    // Sky mushroom cloud: stays full while far away, thins only when the player
+    // approaches the crater; the cap is kept below the vanilla cloud layer.
+    private static final double SKY_DUST_NEAR = 45.0;
+    private static final double SKY_DUST_FAR = 420.0;
+    private static final double SKY_DUST_MAX_DISTANCE = 768.0;
+    // Faint green aura around the landed camera object.
     private static final DustParticleEffect AURA_DUST_GREEN =
             new DustParticleEffect(new Vector3f(0.12f, 0.95f, 0.28f), 1.45f);
     private static final DustParticleEffect AURA_DUST_LIME =
@@ -89,11 +92,18 @@ public final class StoryCampaign {
     private boolean plannedWaterLanding;
     private ServerPlayerEntity initiator;
     private boolean impactPlayed;
-    private boolean forcedBlockImpact;
     private int storyTicks;
     private BlockPos storyCameraPos;
     private ServerWorld storyCameraWorld;
     private final Set<UUID> arrivedPlayers = new HashSet<>();
+    // Shared cutscene: started once when any player approaches the landed camera.
+    private boolean cameraCutsceneActive;
+    private int cameraCutsceneTicks;
+    private ServerWorld cameraCutsceneWorld;
+    private BlockPos cameraCutscenePos;
+    private boolean cameraCutsceneCameraRemoved;
+    private boolean cameraCutsceneTeleported;
+    private int storyItemDropLockTicks;
 
     private StoryCampaign(MinecraftServer server) {
         this.server = server;
@@ -113,13 +123,24 @@ public final class StoryCampaign {
             }
         });
         ServerTickEvents.END_SERVER_TICK.register(server -> {
+            MeteorCutsceneManager.tick(server);
             if (active != null && active.server == server) active.tick();
         });
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            MeteorCutsceneManager.onPlayerJoin(handler.player);
             if (active == null || active.server != server) return;
             ServerPlayerEntity player = handler.player;
             if (active.cameraGranted) active.grantTo(player);
             else active.removeStarterItems(player);
+        });
+        AttackBlockCallback.EVENT.register((player, world, hand, pos, direction) -> {
+            if (world.isClient) return ActionResult.PASS;
+            if (player instanceof ServerPlayerEntity serverPlayer
+                    && world.getBlockState(pos).isOf(ModBlocks.STORY_CAMERA)) {
+                beginStoryCameraCutscene(serverPlayer, pos);
+                return ActionResult.SUCCESS;
+            }
+            return ActionResult.PASS;
         });
         // The airborne prop is only a visual cutscene entity. Interaction is handled
         // by the stationary StoryCameraBlock placed when it lands.
@@ -129,6 +150,7 @@ public final class StoryCampaign {
         StoryCampaign campaign = active;
         if (campaign == null || campaign.cameraGranted || campaign.storyStarted || campaign.startedThisRun) return 0;
         campaign.storyStarted = true;
+        campaign.storyItemDropLockTicks = 0;
         campaign.save();
         campaign.startedThisRun = true;
         campaign.initiator = initiator;
@@ -144,15 +166,48 @@ public final class StoryCampaign {
 
     private void tick() {
         storyTicks++;
+        if (storyItemDropLockTicks > 0) storyItemDropLockTicks--;
+        if (storyTicks % 20 == 0) {
+            syncPocketBackpacks();
+        }
         if (countdownTicks > 0) {
             countdownTicks--;
             if (countdownTicks == 40) broadcastCountdown("2…");
             if (countdownTicks == 20) broadcastCountdown("1…");
             if (countdownTicks == 0) spawnFallingCamera();
         }
-        if (fallingCamera != null && !fallingCamera.isRemoved() && !fallingCamera.isOnGround()
-                && !fallingCamera.isTouchingWater()
-                && fallingCamera.getWorld() instanceof ServerWorld serverWorld) {
+        if (cameraCutsceneActive) {
+            cameraCutsceneTicks++;
+            // Stage 1: fade to black, then teleport everyone to the crater while
+            // the screen is dark and fade back in. This makes the transition smooth
+            // for every player instead of an abrupt position jump.
+            if (!cameraCutsceneTeleported && cameraCutsceneTicks >= 10) {
+                cameraCutsceneTeleported = true;
+                teleportCutscenePlayers();
+            }
+            // Pickup moment: remove the physical camera block, keep cutscene running.
+            if (cameraCutsceneTeleported && !cameraCutsceneCameraRemoved && cameraCutsceneTicks >= 110) {
+                cameraCutsceneCameraRemoved = true;
+                if (cameraCutsceneWorld != null && cameraCutscenePos != null
+                        && cameraCutsceneWorld.getBlockState(cameraCutscenePos).isOf(ModBlocks.STORY_CAMERA)) {
+                    cameraCutsceneWorld.setBlockState(cameraCutscenePos, Blocks.AIR.getDefaultState(), Block.NOTIFY_ALL);
+                    cameraCutsceneWorld.playSound(null, cameraCutscenePos, SoundEvents.ENTITY_ITEM_PICKUP,
+                            SoundCategory.PLAYERS, 0.9f, 1.1f);
+                }
+            }
+            if (cameraCutsceneTicks == 212) {
+                // Fade to black right before control returns to the player.
+                sendCinematicFade("fade_in", 12);
+            }
+            if (cameraCutsceneTicks >= 230) { // fade + ~11s: walk + kneel + pickup + stand + turn
+                finishCameraCutscene();
+            }
+        }
+        if (fallingCamera != null && !fallingCamera.isRemoved()
+                && fallingCamera.getWorld() instanceof ServerWorld serverWorld
+                && flightTicks < FLIGHT_DURATION_TICKS) {
+            int remainingTicks = FLIGHT_DURATION_TICKS - flightTicks;
+            sendFlightCountdown(serverWorld, remainingTicks);
             // Move a temporary server ticket along the meteor's path so its chunk
             // stays ticking even when no player is nearby. Radius 31 keeps the
             // central chunk active; the ticket is released as the meteor advances.
@@ -166,37 +221,21 @@ public final class StoryCampaign {
                     MathHelper.lerp(progress, flightStart.z, flightTarget.z))
                     : from.add(fallingVelocityX, fallingVelocityY, fallingVelocityZ);
             updateMeteorTicket(serverWorld, BlockPos.ofFloored(to.x, to.y, to.z));
-            // Stop at the first collidable block along this flight segment. This makes
-            // the impact point the tree/building hit rather than allowing the visual
-            // prop to tunnel through it on its way to the planned landing.
-            BlockHitResult obstruction = progress < 1.0 && to.distanceTo(from) > 1.0E-4
-                    ? serverWorld.raycast(new RaycastContext(from, to,
-                    RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, fallingCamera))
-                    : null;
-            Vec3d hit = obstruction != null && obstruction.getType() == HitResult.Type.BLOCK
-                    ? obstruction.getPos() : null;
-            // A premature collision must not pull the impact out of the requested
-            // 500-800 block circle; in that case the artifact continues to the
-            // planned landing, which is guaranteed to be in range and safe.
-            double hitDistance = hit == null || flightStart == null
-                    ? Double.NaN : Math.hypot(hit.x - flightStart.x, hit.z - flightStart.z);
-            if (hit != null && hitDistance >= 500.0 && hitDistance <= 800.0) {
-                PolaroidStoryMod.LOGGER.info("Story meteor collided with {} at {}",
-                        serverWorld.getBlockState(obstruction.getBlockPos()).getBlock(), obstruction.getBlockPos());
-                fallingCamera.setPosition(hit.x, hit.y, hit.z);
-                fallingCamera.setVelocity(Vec3d.ZERO);
-                fallingCamera.setOnGround(true);
-                forcedBlockImpact = true;
-            } else {
-                // Drive the artifact along an exact scripted diagonal line toward the
-                // planned landing. Positioning directly (instead of re-applying item
-                // velocity, which vanilla drag/gravity would shorten by ~2%) keeps
-                // the final point precisely inside the 500-800 block circle and on
-                // the planned water/land column.
-                fallingCamera.setPosition(to.x, to.y, to.z);
-                fallingCamera.setVelocity(Vec3d.ZERO);
-            }
+            // Drive the artifact along an exact scripted diagonal line toward the
+            // planned landing. Positioning directly (instead of re-applying item
+            // velocity, which vanilla drag/gravity would shorten by ~2%) keeps
+            // the final point precisely inside the 500-800 block circle and on
+            // the planned landing column.
+            fallingCamera.setPosition(to.x, to.y, to.z);
+            fallingCamera.setVelocity(Vec3d.ZERO);
+            fallingCamera.setFireTicks(0);
+            // A mountain ridge, tall tree or building on the way never stops the
+            // meteor: it punches a through-tunnel and keeps falling. Impact always
+            // happens at the planned landing on the fixed 25s timeline, so every
+            // countdown message in chat matches the real collision time.
+            carveFlightTunnel(serverWorld, from, to);
             emitFlightTrail(serverWorld, fallingCamera.getPos());
+            emitMeteorSkyBeacon(serverWorld, fallingCamera.getPos());
         }
         boolean reachesWaterSurface = fallingCamera != null && !fallingCamera.isRemoved()
                 && plannedWaterLanding && plannedLanding != null
@@ -205,10 +244,17 @@ public final class StoryCampaign {
                 + Math.pow(fallingCamera.getZ() - plannedLanding.getZ() - 0.5, 2) < 9.0;
         boolean waterImpact = fallingCamera != null && !fallingCamera.isRemoved()
                 && (fallingCamera.isTouchingWater() || reachesWaterSurface);
+        // Impact is purely timeline-driven: it always fires when the scripted
+        // descent reaches the planned landing, never earlier on an obstacle.
+        boolean reachesPlannedLanding = fallingCamera != null && !fallingCamera.isRemoved()
+                && flightTicks >= FLIGHT_DURATION_TICKS;
         if (fallingCamera != null && !fallingCamera.isRemoved()
-                && (fallingCamera.isOnGround() || waterImpact || forcedBlockImpact) && !impactPlayed) {
+                && (reachesPlannedLanding || waterImpact) && !impactPlayed) {
             impactPlayed = true;
             World world = fallingCamera.getWorld();
+            if (world instanceof ServerWorld sw) {
+                sendScreenShake(sw, 2.5f, 45);
+            }
             BlockPos landingCenter = waterImpact && plannedLanding != null
                     ? plannedLanding
                     : fallingCamera.getBlockPos();
@@ -243,45 +289,149 @@ public final class StoryCampaign {
     }
 
     /**
-     * Dense neutral smoke around the falling artifact plus a broad plume that
-     * climbs from the artifact into the sky for the whole flight. Nothing here
-     * is anchored to the future crater; the sky dust after landing is separate.
+     * Punches a narrow tunnel through whatever lies on the current flight
+     * segment (mountains, tall trees, buildings), so the meteor visibly burns
+     * through instead of stopping or clipping invisibly into a hillside. The
+     * crater footprint around the planned landing is left untouched: the actual
+     * impact carves that area.
+     */
+    private void carveFlightTunnel(ServerWorld world, Vec3d from, Vec3d to) {
+        if (plannedLanding == null) return;
+        double landingX = plannedLanding.getX() + 0.5;
+        double landingZ = plannedLanding.getZ() + 0.5;
+        double skipRadius = CraterGeometry.RIM_RADIUS + 1.0;
+        double segLen = from.distanceTo(to);
+        int steps = Math.max(1, (int) Math.ceil(segLen / 0.45));
+        int r = (int) Math.ceil(FLIGHT_TUNNEL_RADIUS);
+        double r2 = FLIGHT_TUNNEL_RADIUS * FLIGHT_TUNNEL_RADIUS;
+        BlockPos.Mutable pos = new BlockPos.Mutable();
+        for (int s = 0; s <= steps; s++) {
+            double k = s / (double) steps;
+            double cx = MathHelper.lerp(k, from.x, to.x);
+            double cy = MathHelper.lerp(k, from.y, to.y);
+            double cz = MathHelper.lerp(k, from.z, to.z);
+            if (Math.hypot(cx - landingX, cz - landingZ) < skipRadius) continue;
+            int bx = MathHelper.floor(cx);
+            int by = MathHelper.floor(cy);
+            int bz = MathHelper.floor(cz);
+            for (int dx = -r; dx <= r; dx++) {
+                for (int dy = -r; dy <= r; dy++) {
+                    for (int dz = -r; dz <= r; dz++) {
+                        if (dx * dx + dy * dy + dz * dz > r2) continue;
+                        pos.set(bx + dx, by + dy, bz + dz);
+                        if (!world.isInBuildLimit(pos)) continue;
+                        BlockState state = world.getBlockState(pos);
+                        if (state.isAir() || state.isOf(Blocks.BEDROCK) || state.isOf(Blocks.BARRIER)
+                                || state.hasBlockEntity()) continue;
+                        world.setBlockState(pos, Blocks.AIR.getDefaultState(), Block.NOTIFY_ALL);
+                    }
+                }
+            }
+        }
+    }
+
+    private void sendFlightCountdown(ServerWorld world, int remainingTicks) {
+        if (flightTicks == 1) {
+            sendScreenShake(world, 1.2f, 30);
+            // Derive the announced seconds from the same tick counter that drives
+            // the scripted descent, so the chat timer always matches real impact.
+            int seconds = Math.max(1, (int) Math.ceil(remainingTicks / 20.0));
+            broadcastObfuscated("В небе засечён неопознанный объект. Он приземлится примерно через " + seconds + "...");
+        }
+        if (remainingTicks == 20 * 20) broadcastObfuscated("20...");
+        if (remainingTicks == 15 * 20) broadcastObfuscated("15...");
+        if (remainingTicks == 10 * 20) broadcastObfuscated("10...");
+        if (remainingTicks == 5 * 20) broadcastObfuscated("5...");
+        if (remainingTicks == 3 * 20) broadcastObfuscated("3...");
+        if (remainingTicks == 2 * 20) broadcastObfuscated("2...");
+        if (remainingTicks == 1 * 20) broadcastObfuscated("1...");
+
+        // Show compass only after landing (storyCameraPos set). During flight keep sky mystery.
+    }
+
+    private void broadcastObfuscated(String plain) {
+        Text msg = Text.empty()
+                .append(Text.literal("??? ").formatted(Formatting.DARK_PURPLE, Formatting.OBFUSCATED))
+                .append(Text.literal(plain).formatted(Formatting.LIGHT_PURPLE))
+                .append(Text.literal(" ???").formatted(Formatting.DARK_PURPLE, Formatting.OBFUSCATED));
+        for (ServerPlayerEntity player : server.getPlayerManager().getPlayerList()) {
+            player.sendMessage(msg, false);
+        }
+    }
+
+    private void sendScreenShake(ServerWorld world, float intensity, int durationTicks) {
+        NbtCompound data = new NbtCompound();
+        data.putFloat("intensity", intensity);
+        data.putInt("duration", durationTicks);
+        ru.polaroid.story.network.PolaroidPackets.S2C packet =
+                ru.polaroid.story.network.PolaroidPackets.s2c("screen_shake", data);
+        for (ServerPlayerEntity player : server.getPlayerManager().getPlayerList()) {
+            if (player.getServerWorld() == world) {
+                net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.send(player, packet);
+            }
+        }
+    }
+
+    /**
+     * Long smoke trail behind the falling meteor. Kept reasonably cheap but
+     * stretched far back along the flight path so the trail is clearly visible.
      */
     private void emitFlightTrail(ServerWorld world, Vec3d trail) {
         if (storyTicks % 2 != 0) return;
-        boolean columnTick = storyTicks % 4 == 0;
         for (ServerPlayerEntity viewer : server.getPlayerManager().getPlayerList()) {
             if (viewer.getServerWorld() != world) continue;
-            // Neutral smoke-only trail: avoid blue sky/fire/portal particles
-            // that make the effect look tinted to observers at range.
-            world.spawnParticles(viewer, ParticleTypes.SMOKE, true,
-                    trail.x, trail.y, trail.z, 16, 0.42, 0.42, 0.42, 0.012);
             world.spawnParticles(viewer, ParticleTypes.LARGE_SMOKE, true,
-                    trail.x, trail.y - 0.3, trail.z, 32, 1.2, 1.05, 1.2, 0.016);
+                    trail.x, trail.y - 0.1, trail.z, 8, 0.9, 0.7, 0.9, 0.01);
             world.spawnParticles(viewer, ParticleTypes.CAMPFIRE_COSY_SMOKE, true,
-                    trail.x, trail.y - 0.15, trail.z, 24, 1.0, 1.0, 1.0, 0.010);
+                    trail.x, trail.y + 0.1, trail.z, 6, 0.8, 0.7, 0.8, 0.008);
             world.spawnParticles(viewer, ParticleTypes.CAMPFIRE_SIGNAL_SMOKE, true,
-                    trail.x, trail.y - 0.4, trail.z, 3, 0.7, 1.1, 0.7, 0.006);
-            if (columnTick) {
-                // The plume starts at the artifact and widens as it climbs; upper
-                // layers lag slightly behind the diagonal flight path.
-                for (int height = 4; height <= 88; height += 7) {
-                    double progress = height / 88.0;
-                    double spread = 0.65 + 1.55 * progress;
-                    double driftX = -fallingVelocityX * height * 0.7;
-                    double driftZ = -fallingVelocityZ * height * 0.7;
+                    trail.x, trail.y + 0.2, trail.z, 2, 0.6, 0.6, 0.6, 0.004);
+
+            // Long trail behind the meteor: sample points backwards along its velocity.
+            for (int i = 1; i <= 28; i++) {
+                double t = i * 2.2; // ticks behind
+                double px = trail.x - fallingVelocityX * t * 4.0;
+                double py = trail.y - fallingVelocityY * t * 4.0;
+                double pz = trail.z - fallingVelocityZ * t * 4.0;
+                double spread = 0.45 + i * 0.05;
+                world.spawnParticles(viewer, ParticleTypes.CAMPFIRE_COSY_SMOKE, true,
+                        px, py, pz, 1, spread, 0.25, spread, 0.002);
+                if (i % 2 == 0) {
                     world.spawnParticles(viewer, ParticleTypes.LARGE_SMOKE, true,
-                            trail.x + driftX, trail.y + height, trail.z + driftZ, 3,
-                            spread, 1.15, spread, 0.012);
-                    world.spawnParticles(viewer, ParticleTypes.CAMPFIRE_COSY_SMOKE, true,
-                            trail.x + driftX, trail.y + height + 1.5, trail.z + driftZ, 2,
-                            spread * 0.8, 1.0, spread * 0.8, 0.008);
+                            px, py, pz, 1, spread * 0.7, 0.2, spread * 0.7, 0.002);
                 }
             }
-            if (storyTicks % 10 == 0) {
-                world.spawnParticles(viewer, ParticleTypes.FLASH, true,
-                        trail.x, trail.y + 0.15, trail.z, 1, 0.0, 0.0, 0.0, 0.0);
-            }
+        }
+    }
+
+    /**
+     * Constant sky beacon above the meteor while it flies. Visible from far away,
+     * and it thins out / drops as the player gets close (same idea as sky dust)
+     * so it guides approach without lingering as a noisy close-range cloud.
+     */
+    private void emitMeteorSkyBeacon(ServerWorld world, Vec3d meteorPos) {
+        if (storyTicks % 5 != 0) return;
+        for (ServerPlayerEntity viewer : server.getPlayerManager().getPlayerList()) {
+            if (viewer.getServerWorld() != world) continue;
+            double distance = Math.sqrt(viewer.squaredDistanceTo(meteorPos.x, viewer.getY(), meteorPos.z));
+            if (distance > SKY_DUST_MAX_DISTANCE) continue;
+            double far = clamp((distance - SKY_DUST_NEAR) / (SKY_DUST_FAR - SKY_DUST_NEAR), 0.0, 1.0);
+            double density = smoothstep(Math.max(0.15, far));
+            double topY = Math.min(world.getTopY() - 6, meteorPos.y + 40.0 + 120.0 * far);
+            double spread = 2.5 + 14.0 * far;
+            int count = Math.max(2, (int) Math.round(3.0 + 10.0 * density));
+            world.spawnParticles(viewer, ParticleTypes.CAMPFIRE_SIGNAL_SMOKE, true,
+                    meteorPos.x, topY, meteorPos.z, count, spread, 2.5 + 6.0 * far, spread, 0.002);
+            world.spawnParticles(viewer, ParticleTypes.CLOUD, true,
+                    meteorPos.x, topY - 6.0 * far, meteorPos.z, Math.max(1, count / 2),
+                    spread * 0.8, 1.4, spread * 0.8, 0.001);
+            world.spawnParticles(viewer, ParticleTypes.CAMPFIRE_COSY_SMOKE, true,
+                    meteorPos.x, topY - 12.0 * far, meteorPos.z, Math.max(1, count / 2),
+                    spread * 0.7, 2.0, spread * 0.7, 0.001);
+            // A tall column so it's visible as a "sky trail".
+            world.spawnParticles(viewer, ParticleTypes.CAMPFIRE_SIGNAL_SMOKE, true,
+                    meteorPos.x, topY + 18.0 * far, meteorPos.z, Math.max(1, count / 2),
+                    spread * 0.5, 8.0 + 10.0 * far, spread * 0.5, 0.001);
         }
     }
 
@@ -314,6 +464,7 @@ public final class StoryCampaign {
     private void tickStoryCameraAura() {
         if (storyCameraPos == null || storyCameraWorld == null) return;
         if (storyTicks % 10 == 0) {
+            boolean someoneClose = false;
             for (ServerPlayerEntity viewer : server.getPlayerManager().getPlayerList()) {
                 if (viewer.getServerWorld() != storyCameraWorld) continue;
                 double meters = Math.sqrt(viewer.squaredDistanceTo(storyCameraPos.getX() + 0.5,
@@ -326,11 +477,16 @@ public final class StoryCampaign {
                         viewer.playSoundToPlayer(SoundEvents.BLOCK_BELL_USE,
                                 SoundCategory.PLAYERS, 2.0f, 1.0f);
                     }
+                    if (meters <= 7.0) someoneClose = true;
                 } else if (!arrivedPlayers.contains(viewer.getUuid())) {
-                    viewer.sendMessage(Text.literal("Упал неопознанный объект — "
-                                    + Math.round(meters) + " метров до него")
+                    String arrow = directionArrow(viewer, storyCameraPos.getX() + 0.5, storyCameraPos.getZ() + 0.5);
+                    viewer.sendMessage(Text.literal(arrow + " " + Math.round(meters) + " м")
                             .formatted(Formatting.YELLOW), true);
                 }
+            }
+            // Start the shared cutscene once a player is close enough to the camera.
+            if (someoneClose && !cameraCutsceneActive && !cameraGranted && !MeteorCutsceneManager.isBusy()) {
+                startCameraCutsceneOrManager(storyCameraWorld, storyCameraPos);
             }
         }
         // The dusty sky cloud is viewer-relative and does not require the crater
@@ -351,107 +507,119 @@ public final class StoryCampaign {
     }
 
     /**
-     * Lingering dust/smoke left in the sky after the impact. For a distant viewer
-     * it is a wide, high cloud above the crater; as the viewer approaches, the
-     * cloud thins out, drops lower and contracts toward the crater, vanishing
-     * from the sky at close range.
+     * Mushroom-cloud explosion hanging above the crater. It is big and dense while
+     * the viewer is far away, then thins out and disappears only as they get
+     * closer. The whole cloud stays below the vanilla cloud layer (y=192) so
+     * clouds never hide it.
      */
     private void emitSkyDust(ServerPlayerEntity viewer) {
-        double centerX = storyCameraPos.getX() + 0.5;
-        double centerY = storyCameraPos.getY() + 0.5;
-        double centerZ = storyCameraPos.getZ() + 0.5;
-        double distance = Math.sqrt(viewer.squaredDistanceTo(centerX, viewer.getY(), centerZ));
+        double cx = storyCameraPos.getX() + 0.5;
+        double cy = storyCameraPos.getY() + 0.5;
+        double cz = storyCameraPos.getZ() + 0.5;
+        double distance = Math.sqrt(viewer.squaredDistanceTo(cx, viewer.getY(), cz));
         if (distance > SKY_DUST_MAX_DISTANCE) return;
         double far = clamp((distance - SKY_DUST_NEAR) / (SKY_DUST_FAR - SKY_DUST_NEAR), 0.0, 1.0);
         double density = smoothstep(far);
         if (density <= 0.02) return;
 
-        double cloudY = centerY + 14.0 + 72.0 * far;
-        double spreadXZ = 5.0 + 44.0 * far;
-        double spreadY = 2.5 + 10.0 * far;
-        int count = (int) Math.round(4.0 + 16.0 * density);
-        int large = Math.max(1, (int) Math.round(count * 0.35));
-        int cosy = Math.max(1, (int) Math.round(count * 0.45));
-        int signal = Math.max(1, (int) Math.round(count * 0.20));
-        // Cloud/dust body hovering in the sky above the crater.
+        // Cap: wide, slightly domed disc below the cloud layer.
+        double capY = Math.min(cy + 30.0 + 42.0 * far, 176.0);
+        double capRadius = 5.0 + 22.0 * far;
+        double capThickness = 1.6 + 4.0 * far;
+        int capPuffs = (int) Math.round(6.0 + 22.0 * density);
+        int capClouds = Math.max(1, capPuffs / 2);
         storyCameraWorld.spawnParticles(viewer, ParticleTypes.CLOUD, true,
-                centerX, cloudY, centerZ, large, spreadXZ, spreadY * 0.4, spreadXZ, 0.002);
+                cx, capY, cz, capClouds, capRadius, capThickness * 0.30, capRadius, 0.001);
         storyCameraWorld.spawnParticles(viewer, ParticleTypes.LARGE_SMOKE, true,
-                centerX, cloudY, centerZ, large, spreadXZ, spreadY, spreadXZ, 0.004);
+                cx, capY + 0.4, cz, capPuffs, capRadius * 0.9, capThickness, capRadius * 0.9, 0.003);
+        // Thinner skirt under the cap gives the classic mushroom silhouette.
         storyCameraWorld.spawnParticles(viewer, ParticleTypes.CAMPFIRE_COSY_SMOKE, true,
-                centerX, cloudY + 2.0, centerZ, cosy, spreadXZ * 0.9, spreadY, spreadXZ * 0.9, 0.003);
-        storyCameraWorld.spawnParticles(viewer, ParticleTypes.CAMPFIRE_SIGNAL_SMOKE, true,
-                centerX, cloudY + 4.0, centerZ, signal, spreadXZ * 0.8, spreadY, spreadXZ * 0.8, 0.002);
-        // Lower drifting haze that reaches down toward the crater as the viewer
-        // gets closer (still outside the close-range fade radius).
-        if (density > 0.12) {
-            double hazeY = centerY + 5.0 + 14.0 * far;
+                cx, capY - capThickness - 0.8, cz, Math.max(1, capPuffs / 2),
+                capRadius * 0.8, 0.7, capRadius * 0.8, 0.002);
+
+        // Stem: a column rising from the crater into the cap.
+        double stemBottom = cy + 3.0;
+        double stemTop = Math.max(stemBottom + 4.0, capY - capThickness - 3.0);
+        double stemHalf = (stemTop - stemBottom) * 0.5;
+        double stemCenter = stemBottom + stemHalf;
+        int stemPuffs = (int) Math.round(3.0 + 5.0 * density);
+        storyCameraWorld.spawnParticles(viewer, ParticleTypes.CAMPFIRE_COSY_SMOKE, true,
+                cx, stemCenter, cz, stemPuffs, 1.2 + 1.4 * far, stemHalf, 1.2 + 1.4 * far, 0.002);
+        storyCameraWorld.spawnParticles(viewer, ParticleTypes.LARGE_SMOKE, true,
+                cx, stemBottom + stemHalf * 0.6, cz, Math.max(1, stemPuffs / 2),
+                1.0, stemHalf * 0.6, 1.0, 0.003);
+
+        // Faint ashy haze right above the crater when relatively close.
+        if (density > 0.10) {
             storyCameraWorld.spawnParticles(viewer, ParticleTypes.CLOUD, true,
-                    centerX, hazeY, centerZ, Math.max(1, large / 2),
-                    spreadXZ * 0.55, 1.6, spreadXZ * 0.55, 0.003);
+                    cx, cy + 6.0 + 8.0 * far, cz, Math.max(1, capClouds / 2),
+                    3.0 + 6.0 * far, 1.2, 3.0 + 6.0 * far, 0.002);
         }
     }
 
-    /** Bright green ring/helix aura around the landed camera object. */
+    /** Almost invisible green shimmer: literally two or three dust sparks every ~1.5s. */
     private void emitAura() {
+        if (storyCameraPos == null || storyCameraWorld == null) return;
+        if (storyTicks % 30 != 7) return;
         double cx = storyCameraPos.getX() + 0.5;
         double cy = storyCameraPos.getY() + 0.5;
         double cz = storyCameraPos.getZ() + 0.5;
-        boolean helixTick = storyTicks % 2 == 0;
-        boolean sparkleTick = storyTicks % 4 == 0;
-        boolean waveTick = storyTicks % 16 == 0;
-        if (!helixTick && !sparkleTick && !waveTick) return;
         for (ServerPlayerEntity viewer : server.getPlayerManager().getPlayerList()) {
             if (viewer.getServerWorld() != storyCameraWorld) continue;
-            if (viewer.squaredDistanceTo(cx, cy, cz) > 64.0 * 64.0) continue;
-            if (helixTick) {
-                double phase = storyTicks * 0.16;
-                // Double helix of green dust rising around the camera.
-                for (int i = 0; i < 10; i++) {
-                    double angle = phase + i * (Math.PI * 2.0 / 10.0);
-                    double radius = 0.95 + 0.10 * Math.sin(phase * 0.7 + i);
-                    double rise = ((i * 0.13 + storyTicks * 0.018) % 1.45);
-                    storyCameraWorld.spawnParticles(viewer,
-                            i % 2 == 0 ? AURA_DUST_GREEN : AURA_DUST_LIME, true,
-                            cx + Math.cos(angle) * radius, cy - 0.35 + rise,
-                            cz + Math.sin(angle) * radius, 1, 0.0, 0.0, 0.0, 0.0);
-                }
-                // Counter-rotating inner ring hugging the object base.
-                for (int i = 0; i < 6; i++) {
-                    double angle = -phase * 0.8 + i * (Math.PI * 2.0 / 6.0);
-                    double radius = 0.7 + 0.08 * Math.cos(phase + i);
-                    storyCameraWorld.spawnParticles(viewer, AURA_DUST_GREEN, true,
-                            cx + Math.cos(angle) * radius,
-                            cy - 0.25 + 0.06 * Math.sin(phase + i),
-                            cz + Math.sin(angle) * radius, 1, 0.0, 0.0, 0.0, 0.0);
-                }
-            }
-            if (sparkleTick) {
-                // Bright green sparkles spiraling upward.
-                double phase = storyTicks * 0.12;
-                for (int i = 0; i < 5; i++) {
-                    double angle = phase + i * (Math.PI * 2.0 / 5.0);
-                    double radius = 1.15 + 0.25 * Math.sin(phase * 0.5 + i);
-                    storyCameraWorld.spawnParticles(viewer, ParticleTypes.HAPPY_VILLAGER, true,
-                            cx + Math.cos(angle) * radius,
-                            cy + 0.15 + i * 0.22 + 0.15 * Math.sin(phase + i),
-                            cz + Math.sin(angle) * radius, 1, 0.0, 0.0, 0.0, 0.0);
-                }
-            }
-            if (waveTick) {
-                // Expanding shockwave ring of green dust along the ground.
-                for (int i = 0; i < 18; i++) {
-                    double angle = i * (Math.PI * 2.0 / 18.0) + storyTicks * 0.03;
-                    storyCameraWorld.spawnParticles(viewer, AURA_DUST_LIME, true,
-                            cx + Math.cos(angle) * 1.7, cy - 0.42, cz + Math.sin(angle) * 1.7,
-                            1, 0.0, 0.0, 0.0, 0.0);
-                }
+            if (viewer.squaredDistanceTo(cx, cy, cz) > 48.0 * 48.0) continue;
+            int count = 2 + ((storyTicks / 30) % 2); // 2 or 3 particles, never more
+            for (int i = 0; i < count; i++) {
+                double angle = storyTicks * 1.7 + i * 2.1;
+                double radius = 0.55 + 0.12 * Math.sin(storyTicks * 0.31 + i);
+                storyCameraWorld.spawnParticles(viewer,
+                        i % 2 == 0 ? AURA_DUST_GREEN : AURA_DUST_LIME, true,
+                        cx + Math.cos(angle) * radius,
+                        cy - 0.18 + 0.35 * Math.abs(Math.sin(storyTicks * 0.19 + i)),
+                        cz + Math.sin(angle) * radius, 1, 0.0, 0.0, 0.0, 0.0);
             }
         }
     }
 
     private static double smoothstep(double value) {
         return value * value * (3.0 - 2.0 * value);
+    }
+
+    private void syncPocketBackpacks() {
+        for (ServerPlayerEntity subject : server.getPlayerManager().getPlayerList()) {
+            boolean hasCamera = hasPocketCamera(subject);
+            NbtCompound data = new NbtCompound();
+            data.putUuid("player", subject.getUuid());
+            data.putBoolean("hasCamera", hasCamera);
+            ru.polaroid.story.network.PolaroidPackets.S2C packet =
+                    ru.polaroid.story.network.PolaroidPackets.s2c("pocket_backpack", data);
+            for (ServerPlayerEntity viewer : server.getPlayerManager().getPlayerList()) {
+                net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.send(viewer, packet);
+            }
+        }
+    }
+
+    private static boolean hasPocketCamera(ServerPlayerEntity player) {
+        SimpleInventory pockets = ((PocketInventoryAccess) player).polaroid$getPockets();
+        for (int i = 0; i < pockets.size(); i++) {
+            if (pockets.getStack(i).isOf(ModItems.CAMERA)) return true;
+        }
+        return false;
+    }
+
+    private static String directionArrow(ServerPlayerEntity player, double targetX, double targetZ) {
+        double dx = targetX - player.getX();
+        double dz = targetZ - player.getZ();
+        float angleToTarget = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float relative = MathHelper.wrapDegrees(angleToTarget - player.getYaw());
+        // 8-sector arrow pointing where the player should move/look.
+        if (relative >= -22.5f && relative < 22.5f) return "↑";
+        if (relative >= 22.5f && relative < 67.5f) return "↗";
+        if (relative >= 67.5f && relative < 112.5f) return "→";
+        if (relative >= 112.5f && relative < 157.5f) return "↘";
+        if (relative >= -67.5f && relative < -22.5f) return "↖";
+        if (relative >= -112.5f && relative < -67.5f) return "←";
+        if (relative >= -157.5f && relative < -112.5f) return "↙";
+        return "↓";
     }
 
     private static double clamp(double value, double min, double max) {
@@ -465,16 +633,13 @@ public final class StoryCampaign {
     }
 
     /**
-     * Build a visible magmatic raft whose top sits at the water surface and
-     * return the position directly above it, so the landed camera rests on the
-     * surface instead of sinking into the water.
+     * Water impact: meteor punches through water and leaves a hot crater on the bottom.
+     * The camera is placed on the crater floor (bottom), not floating on the surface.
      */
     private BlockPos createWaterImpactSurface(ServerWorld world, BlockPos center) {
         int waterTopY = world.getTopY(Heightmap.Type.MOTION_BLOCKING_NO_LEAVES,
                 center.getX(), center.getZ()) - 1;
         if (!isWaterAt(world, center.getX(), waterTopY, center.getZ())) {
-            // The heightmap may point at a plant or boat above the water; find
-            // the actual top water block in the centre column instead.
             for (int y = waterTopY + 3; y >= waterTopY - 6; y--) {
                 if (isWaterAt(world, center.getX(), y, center.getZ())) {
                     waterTopY = y;
@@ -482,35 +647,64 @@ public final class StoryCampaign {
                 }
             }
         }
+        int floorY = findUnderwaterFloor(world, center.getX(), waterTopY, center.getZ());
+        long seed = world.getSeed() ^ center.asLong() ^ 0xA11A5L;
+
+        // Carve impact bowl into the underwater floor and clear water/plants above it.
         for (int dx = -6; dx <= 6; dx++) {
             for (int dz = -6; dz <= 6; dz++) {
-                int distanceSquared = dx * dx + dz * dz;
-                if (distanceSquared > 36) continue;
-                int x = center.getX() + dx, z = center.getZ() + dz;
-                int surfaceY = world.getTopY(Heightmap.Type.MOTION_BLOCKING_NO_LEAVES, x, z) - 1;
-                if (Math.abs(surfaceY - waterTopY) > 1 || !isWaterAt(world, x, surfaceY, z)) {
-                    surfaceY = waterTopY;
+                int distSq = dx * dx + dz * dz;
+                if (distSq > 36) continue;
+                int x = center.getX() + dx;
+                int z = center.getZ() + dz;
+                int localFloor = findUnderwaterFloor(world, x, waterTopY, z);
+                int depth = distSq <= 4 ? 2 : distSq <= 16 ? 1 : 0;
+
+                for (int y = localFloor + 4; y >= localFloor - depth; y--) {
+                    BlockPos pos = new BlockPos(x, y, z);
+                    if (!world.isInBuildLimit(pos)) continue;
+                    BlockState state = world.getBlockState(pos);
+                    if (state.isOf(Blocks.BEDROCK) || state.isOf(Blocks.BARRIER) || state.hasBlockEntity()) continue;
+                    // Clear water, plants, loose blocks in the impact column.
+                    if (!state.getFluidState().isEmpty() || state.isReplaceable() || !state.isSolidBlock(world, pos)) {
+                        world.setBlockState(pos, Blocks.WATER.getDefaultState(), Block.NOTIFY_ALL);
+                    }
                 }
-                if (isWaterAt(world, x, surfaceY, z)) {
-                    BlockState raft = distanceSquared <= 16 ? Blocks.MAGMA_BLOCK.getDefaultState()
-                            : Blocks.OBSIDIAN.getDefaultState();
-                    world.setBlockState(new BlockPos(x, surfaceY, z), raft, Block.NOTIFY_ALL);
-                } else {
-                    // Shore column inside the outer ring: keep the landing cell
-                    // clear so the camera cannot be buried by terrain or plants.
-                    for (int clearY = waterTopY + 1; clearY <= waterTopY + 3; clearY++) {
-                        BlockPos above = new BlockPos(x, clearY, z);
-                        BlockState state = world.getBlockState(above);
-                        if (!state.isAir() && state.getFluidState().isEmpty()
-                                && !state.hasBlockEntity() && !state.isOf(Blocks.BEDROCK)) {
-                            world.setBlockState(above, Blocks.AIR.getDefaultState(), Block.NOTIFY_ALL);
-                        }
+
+                // Hot crater floor at bottom.
+                BlockPos floorPos = new BlockPos(x, localFloor - depth, z);
+                if (world.isInBuildLimit(floorPos)) {
+                    BlockState support = world.getBlockState(floorPos);
+                    if (!support.isOf(Blocks.BEDROCK) && !support.hasBlockEntity()) {
+                        BlockState mat = distSq <= 4 ? Blocks.MAGMA_BLOCK.getDefaultState()
+                                : distSq <= 16 ? craterMaterial(dx, dz, 2, seed)
+                                : craterMaterial(dx, dz, 20, seed);
+                        world.setBlockState(floorPos, mat, Block.NOTIFY_ALL);
+                    }
+                }
+                // Make sure space above camera/floor is water (not buried).
+                for (int y = localFloor - depth + 1; y <= localFloor + 2; y++) {
+                    BlockPos clear = new BlockPos(x, y, z);
+                    if (!world.isInBuildLimit(clear)) continue;
+                    BlockState st = world.getBlockState(clear);
+                    if (!st.isOf(Blocks.BEDROCK) && !st.hasBlockEntity()) {
+                        world.setBlockState(clear, Blocks.WATER.getDefaultState(), Block.NOTIFY_ALL);
                     }
                 }
             }
         }
-        // The raft replaces the top water block, so its top face is at waterTopY + 1.
-        return new BlockPos(center.getX(), waterTopY + 1, center.getZ());
+        // Place camera on the bottom crater floor (underwater).
+        return new BlockPos(center.getX(), floorY - 2 + 1, center.getZ());
+    }
+
+    private static int findUnderwaterFloor(ServerWorld world, int x, int waterTopY, int z) {
+        int minY = Math.max(world.getBottomY() + 1, waterTopY - 48);
+        for (int y = waterTopY; y >= minY; y--) {
+            BlockState state = world.getBlockState(new BlockPos(x, y, z));
+            if (state.getFluidState().isIn(FluidTags.WATER) || state.isAir() || state.isReplaceable()) continue;
+            return y;
+        }
+        return Math.max(world.getBottomY() + 1, waterTopY - 1);
     }
 
     private static boolean isWaterAt(ServerWorld world, int x, int y, int z) {
@@ -522,96 +716,168 @@ public final class StoryCampaign {
     private BlockPos createImpactCrater(ServerWorld world, BlockPos center, boolean waterImpact) {
         int extent = CraterGeometry.DEBRIS_RADIUS + 1;
         int width = extent * 2 + 1;
-        int[][] groundY = new int[width][width];
+        int[][] surfaceY = new int[width][width];
         long seed = world.getSeed() ^ center.asLong();
 
-        // Use terrain height, deliberately excluding leaves. The old WORLD_SURFACE
-        // sampling treated tree crowns and rooftops as ground and built floating debris.
+        // Sample the real landscape first. The crater now adapts to the terrain
+        // around the impact instead of flattening a huge cylinder through it.
         for (int dx = -extent; dx <= extent; dx++) {
             for (int dz = -extent; dz <= extent; dz++) {
-                int x = center.getX() + dx, z = center.getZ() + dz;
-                groundY[dx + extent][dz + extent] = findTerrainSurface(world, x, z);
+                surfaceY[dx + extent][dz + extent] =
+                        findTerrainSurface(world, center.getX() + dx, center.getZ() + dz);
+            }
+        }
+        int sum = 0;
+        int samples = 0;
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                sum += surfaceY[dx + extent][dz + extent];
+                samples++;
+            }
+        }
+        // Average local level: on a slope the bowl sits naturally in the landscape.
+        int centerGround = Math.round(sum / (float) samples);
+        int centerFloor = centerGround - 2;
+
+        // 1) Terraced bowl, carved only inside the bowl radius. The outer ring of
+        // the bowl becomes a one-block-high shelf and the surrounding terrain and
+        // rim stay untouched, so the crater sits in the landscape instead of
+        // cutting a sheer cylinder through it.
+        for (int dx = -CraterGeometry.BOWL_RADIUS; dx <= CraterGeometry.BOWL_RADIUS; dx++) {
+            for (int dz = -CraterGeometry.BOWL_RADIUS; dz <= CraterGeometry.BOWL_RADIUS; dz++) {
+                double dist = Math.sqrt(dx * dx + dz * dz);
+                if (dist > CraterGeometry.BOWL_RADIUS) continue;
+                int x = center.getX() + dx;
+                int z = center.getZ() + dz;
+                // Keep the stair corridor on the south side at full depth.
+                boolean stairLane = Math.abs(dx) <= 1 && dz >= 0;
+                boolean shelf = !stairLane && dist > CraterGeometry.BOWL_RADIUS - 1.4;
+                int floorY = shelf ? centerFloor + 1 : centerFloor;
+                int localTop = world.getTopY(Heightmap.Type.WORLD_SURFACE, x, z);
+                for (int y = floorY + 1; y <= localTop; y++) {
+                    BlockPos pos = new BlockPos(x, y, z);
+                    if (!world.isInBuildLimit(pos)) continue;
+                    BlockState state = world.getBlockState(pos);
+                    if (state.isAir() || state.isOf(Blocks.BEDROCK) || state.isOf(Blocks.BARRIER)
+                            || state.hasBlockEntity()) continue;
+                    world.setBlockState(pos, Blocks.AIR.getDefaultState(), Block.NOTIFY_ALL);
+                }
+                BlockPos floorPos = new BlockPos(x, floorY, z);
+                if (world.isInBuildLimit(floorPos)) {
+                    BlockState support = world.getBlockState(floorPos);
+                    if (!support.isOf(Blocks.BEDROCK) && !support.hasBlockEntity()) {
+                        int band = shelf ? 3 : (dist <= 3.5 ? 4 : 2);
+                        world.setBlockState(floorPos,
+                                craterMaterial(dx, dz, band, seed), Block.NOTIFY_ALL);
+                    }
+                }
+                // Fill under the floor so it never floats above lower terrain.
+                for (int y = floorY - 1; y >= floorY - 12; y--) {
+                    BlockPos below = new BlockPos(x, y, z);
+                    if (!world.isInBuildLimit(below)) break;
+                    BlockState belowState = world.getBlockState(below);
+                    if (!belowState.isAir() && !belowState.isReplaceable()
+                            && belowState.getFluidState().isEmpty()) break;
+                    world.setBlockState(below, Blocks.BLACKSTONE.getDefaultState(), Block.NOTIFY_ALL);
+                }
             }
         }
 
-        int centerGround = groundY[extent][extent];
-        int centerFloor = centerGround - CraterGeometry.bowlDepth(0, 0, seed);
-        if (waterImpact) sealCraterPerimeter(world, center, groundY, extent, centerFloor);
-
-        // Clear every object above the real soil/stone surface in the impact radius.
-        // Scanning for terrain blocks (instead of relying on a heightmap) is essential:
-        // trunks are motion-blocking too, and used to be mistaken for the ground.
+        // 2) Broken lip that follows the existing surface: only a few blocks are
+        // placed on top of the terrain, nothing is excavated outside the bowl.
         for (int dx = -CraterGeometry.RIM_RADIUS; dx <= CraterGeometry.RIM_RADIUS; dx++) {
             for (int dz = -CraterGeometry.RIM_RADIUS; dz <= CraterGeometry.RIM_RADIUS; dz++) {
-                if (dx * dx + dz * dz > CraterGeometry.RIM_RADIUS * CraterGeometry.RIM_RADIUS) continue;
-                int ix = dx + extent, iz = dz + extent;
-                int x = center.getX() + dx, z = center.getZ() + dz;
-                int terrainY = groundY[ix][iz];
-                int topY = world.getTopY(Heightmap.Type.WORLD_SURFACE, x, z) - 1;
-                for (int y = terrainY + 1; y <= topY; y++) {
-                    BlockPos pos = new BlockPos(x, y, z);
+                double dist = Math.sqrt(dx * dx + dz * dz);
+                if (dist <= CraterGeometry.BOWL_RADIUS + 0.5 || dist > CraterGeometry.RIM_RADIUS) continue;
+                int height = CraterGeometry.rimHeight(dx, dz, seed);
+                if (height <= 0) continue;
+                int x = center.getX() + dx;
+                int z = center.getZ() + dz;
+                int top = world.getTopY(Heightmap.Type.MOTION_BLOCKING_NO_LEAVES, x, z);
+                for (int i = 0; i < height; i++) {
+                    BlockPos pos = new BlockPos(x, top + i, z);
+                    if (!world.isInBuildLimit(pos)) break;
                     BlockState state = world.getBlockState(pos);
-                    if (state.isAir() || state.isOf(Blocks.BEDROCK) || state.isOf(Blocks.BARRIER)) continue;
-                    world.setBlockState(pos, Blocks.AIR.getDefaultState(), Block.NOTIFY_ALL);
-                }
-
-                int depth = CraterGeometry.bowlDepth(dx, dz, seed);
-                // Excavate down into the native soil/stone, then replace only the
-                // supported exposed floor with hellstone. No material is placed above
-                // the old land surface, so trees/buildings cannot turn into floating piles.
-                for (int layer = 0; layer < depth; layer++) {
-                    BlockPos pos = new BlockPos(x, terrainY - layer, z);
-                    BlockState state = world.getBlockState(pos);
-                    if (state.isAir() || state.isOf(Blocks.BEDROCK) || state.isOf(Blocks.BARRIER)) break;
-                    world.setBlockState(pos, Blocks.AIR.getDefaultState(), Block.NOTIFY_ALL);
-                }
-                int exposedFloorY = terrainY - depth;
-                BlockPos floor = new BlockPos(x, exposedFloorY, z);
-                BlockState support = world.getBlockState(floor);
-                if (!support.isAir() && !support.isOf(Blocks.BEDROCK) && !support.isOf(Blocks.BARRIER)) {
-                    world.setBlockState(floor, craterMaterial(dx, dz, depth, seed), Block.NOTIFY_ALL);
+                    if (!state.isAir() && !state.isReplaceable()) break;
+                    world.setBlockState(pos, craterMaterial(dx, dz, 10, seed), Block.NOTIFY_ALL);
                 }
             }
         }
 
-        // Rebuild the impact lip after excavation: a low continuous irregular rim,
-        // two-block ridges in select sectors, and sparse ejecta outside the ring.
-        // These are the terraced silhouettes described by CraterGeometry rather than
-        // a perfectly circular empty hole. Block entities remain untouched.
-        for (int dx = -extent; dx <= extent; dx++) {
-            for (int dz = -extent; dz <= extent; dz++) {
-                int ix = dx + extent, iz = dz + extent;
-                int x = center.getX() + dx, z = center.getZ() + dz;
-                int terrainY = groundY[ix][iz];
-                int rimHeight = CraterGeometry.rimHeight(dx, dz, seed);
-                for (int layer = 0; layer < rimHeight; layer++) {
-                    BlockPos rimPos = new BlockPos(x, terrainY + 1 + layer, z);
-                    if (!world.isInBuildLimit(rimPos)) continue;
-                    BlockState existing = world.getBlockState(rimPos);
-                    if (existing.hasBlockEntity() || (!existing.isAir() && !existing.isReplaceable())) continue;
-                    world.setBlockState(rimPos, craterMaterial(dx, dz, 10 + layer, seed), Block.NOTIFY_ALL);
+        // 3) Walkable stair path on the south side, starting from the real ground.
+        // It stops at dz=3 so the pedestal stands on a flat apron; someone
+        // approaching from the south steps down one block off the last stair.
+        int pathX = 0;
+        int pathStartZ = CraterGeometry.RIM_RADIUS;
+        int pathEndZ = 3;
+        int topStepY = Math.min(centerGround + 3, Math.max(centerFloor,
+                world.getTopY(Heightmap.Type.MOTION_BLOCKING_NO_LEAVES,
+                        center.getX() + pathX, center.getZ() + pathStartZ) - 1));
+        int bottomStepY = centerFloor;
+        int totalSteps = Math.max(1, pathStartZ - pathEndZ);
+        for (int dz = pathStartZ; dz >= pathEndZ; dz--) {
+            int stepIndex = pathStartZ - dz;
+            int stepY = Math.round(topStepY + (bottomStepY - topStepY) * (stepIndex / (float) totalSteps));
+            int x = center.getX() + pathX;
+            int z = center.getZ() + dz;
+            for (int wx = -1; wx <= 1; wx++) {
+                int px = x + wx;
+                BlockPos floorPos = new BlockPos(px, stepY, z);
+                if (world.isInBuildLimit(floorPos)) {
+                    BlockState support = world.getBlockState(floorPos);
+                    if (!support.isOf(Blocks.BEDROCK) && !support.hasBlockEntity()) {
+                        world.setBlockState(floorPos, Blocks.POLISHED_BLACKSTONE_BRICKS.getDefaultState(), Block.NOTIFY_ALL);
+                    }
                 }
-                if (rimHeight == 0 && CraterGeometry.debrisHeight(dx, dz, seed) > 0) {
-                    BlockPos debris = new BlockPos(x, terrainY + 1, z);
-                    if (world.isInBuildLimit(debris)) {
-                        BlockState existing = world.getBlockState(debris);
-                        if (!existing.hasBlockEntity() && (existing.isAir() || existing.isReplaceable())) {
-                            world.setBlockState(debris, craterMaterial(dx, dz, 20, seed), Block.NOTIFY_ALL);
-                        }
+                for (int y = stepY + 1; y <= stepY + 4; y++) {
+                    BlockPos clear = new BlockPos(px, y, z);
+                    if (!world.isInBuildLimit(clear)) continue;
+                    BlockState st = world.getBlockState(clear);
+                    if (!st.isAir() && !st.isOf(Blocks.BEDROCK) && !st.hasBlockEntity()) {
+                        world.setBlockState(clear, Blocks.AIR.getDefaultState(), Block.NOTIFY_ALL);
+                    }
+                }
+                for (int y = stepY - 1; y >= stepY - 2; y--) {
+                    BlockPos below = new BlockPos(px, y, z);
+                    if (!world.isInBuildLimit(below)) continue;
+                    BlockState belowState = world.getBlockState(below);
+                    if (belowState.isAir() || belowState.isReplaceable() || !belowState.getFluidState().isEmpty()) {
+                        world.setBlockState(below, Blocks.BLACKSTONE.getDefaultState(), Block.NOTIFY_ALL);
                     }
                 }
             }
         }
 
-        // Remove water within the carved bowl so it cannot refill immediately.
+        // 4) Raised center pedestal: a visible 1-block column standing on the flat
+        // crater floor. The camera prop is placed on top of it (never in the dirt).
+        BlockPos pedestalBase = new BlockPos(center.getX(), centerFloor, center.getZ());
+        BlockPos pedestalTop = new BlockPos(center.getX(), centerFloor + 1, center.getZ());
+        if (world.isInBuildLimit(pedestalBase)) {
+            world.setBlockState(pedestalBase, Blocks.POLISHED_BLACKSTONE.getDefaultState(), Block.NOTIFY_ALL);
+        }
+        if (world.isInBuildLimit(pedestalTop)) {
+            world.setBlockState(pedestalTop, Blocks.POLISHED_BLACKSTONE.getDefaultState(), Block.NOTIFY_ALL);
+        }
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                for (int y = centerFloor + 2; y <= centerFloor + 6; y++) {
+                    BlockPos clear = new BlockPos(center.getX() + dx, y, center.getZ() + dz);
+                    if (!world.isInBuildLimit(clear)) continue;
+                    BlockState st = world.getBlockState(clear);
+                    if (!st.isAir() && !st.isOf(Blocks.BEDROCK) && !st.hasBlockEntity() && !st.isOf(ModBlocks.STORY_CAMERA)) {
+                        world.setBlockState(clear, Blocks.AIR.getDefaultState(), Block.NOTIFY_ALL);
+                    }
+                }
+            }
+        }
+
+        // 5) Remove water inside the bowl only so it cannot refill immediately.
         for (int dx = -CraterGeometry.BOWL_RADIUS; dx <= CraterGeometry.BOWL_RADIUS; dx++) {
             for (int dz = -CraterGeometry.BOWL_RADIUS; dz <= CraterGeometry.BOWL_RADIUS; dz++) {
                 if (dx * dx + dz * dz > CraterGeometry.BOWL_RADIUS * CraterGeometry.BOWL_RADIUS) continue;
                 int x = center.getX() + dx, z = center.getZ() + dz;
-                int top = world.getTopY(Heightmap.Type.WORLD_SURFACE, x, z);
-                int floor = groundY[dx + extent][dz + extent]
-                        - CraterGeometry.bowlDepth(dx, dz, seed);
-                for (int y = Math.max(world.getBottomY(), floor); y <= top; y++) {
+                int top = Math.max(centerFloor, world.getTopY(Heightmap.Type.WORLD_SURFACE, x, z));
+                for (int y = Math.max(world.getBottomY(), centerFloor); y <= top; y++) {
                     BlockPos pos = new BlockPos(x, y, z);
                     if (!world.getBlockState(pos).getFluidState().isEmpty()) {
                         world.setBlockState(pos, Blocks.AIR.getDefaultState(), Block.NOTIFY_ALL);
@@ -619,7 +885,85 @@ public final class StoryCampaign {
                 }
             }
         }
-        return new BlockPos(center.getX(), centerFloor + 1, center.getZ());
+        // Re-assert the pedestal after the water cleanup pass, then clear the
+        // space where the camera block will sit.
+        world.setBlockState(pedestalBase, Blocks.POLISHED_BLACKSTONE.getDefaultState(), Block.NOTIFY_ALL);
+        world.setBlockState(pedestalTop, Blocks.POLISHED_BLACKSTONE.getDefaultState(), Block.NOTIFY_ALL);
+        for (int y = centerFloor + 2; y <= centerFloor + 6; y++) {
+            BlockPos clear = new BlockPos(center.getX(), y, center.getZ());
+            BlockState st = world.getBlockState(clear);
+            if (!st.isAir() && !st.hasBlockEntity()) {
+                world.setBlockState(clear, Blocks.AIR.getDefaultState(), Block.NOTIFY_ALL);
+            }
+        }
+
+        // 6) Detail: jagged shards of stairs/slabs/blocks poking out of the floor.
+        addCraterSpikes(world, center, centerFloor, seed);
+
+        // Camera block sits on the pedestal column (one block above the floor).
+        return new BlockPos(center.getX(), centerFloor + 2, center.getZ());
+    }
+
+    /** Scattered sharp shards (stairs/slabs/blocks) inside the crater floor. */
+    private void addCraterSpikes(ServerWorld world, BlockPos center, int centerFloor, long seed) {
+        java.util.Random rng = new java.util.Random(seed ^ 0x5EEDBEEFL);
+        Direction[] horizontal = {Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
+        int placed = 0;
+        for (int attempt = 0; attempt < 64 && placed < 14; attempt++) {
+            double angle = rng.nextDouble() * Math.PI * 2.0;
+            // Decorate the outer floor ring: inside the four approach lanes and
+            // clear of the pedestal/stair corridor.
+            double radius = 4.9 + rng.nextDouble() * 1.5;
+            int dx = (int) Math.round(Math.cos(angle) * radius);
+            int dz = (int) Math.round(Math.sin(angle) * radius);
+            // Keep the approach lanes, the stair path and the pedestal area clear.
+            if (Math.abs(dx) <= 2 && dz >= 0) continue;
+            if (dx * dx + dz * dz > (CraterGeometry.BOWL_RADIUS - 1) * (CraterGeometry.BOWL_RADIUS - 1)) continue;
+            BlockPos base = new BlockPos(center.getX() + dx, centerFloor + 1, center.getZ() + dz);
+            if (!world.getBlockState(base).isAir()) continue;
+            if (!world.getBlockState(base.down()).isSolidBlock(world, base.down())) continue;
+            Direction facing = horizontal[rng.nextInt(horizontal.length)];
+            int kind = rng.nextInt(4);
+            if (kind == 0) {
+                world.setBlockState(base, Blocks.BLACKSTONE.getDefaultState(), Block.NOTIFY_ALL);
+                BlockPos tip = base.up();
+                if (world.getBlockState(tip).isAir()) {
+                    world.setBlockState(tip, Blocks.POLISHED_BLACKSTONE_BRICK_STAIRS.getDefaultState()
+                            .with(StairsBlock.FACING, facing), Block.NOTIFY_ALL);
+                }
+            } else if (kind == 1) {
+                world.setBlockState(base, Blocks.MAGMA_BLOCK.getDefaultState(), Block.NOTIFY_ALL);
+                BlockPos tip = base.up();
+                if (world.getBlockState(tip).isAir()) {
+                    world.setBlockState(tip, Blocks.POLISHED_BLACKSTONE_BRICK_SLAB.getDefaultState(), Block.NOTIFY_ALL);
+                }
+                BlockPos tip2 = base.up(2);
+                if (world.getBlockState(tip2).isAir()) {
+                    world.setBlockState(tip2, Blocks.POLISHED_BLACKSTONE_BRICK_SLAB.getDefaultState(), Block.NOTIFY_ALL);
+                }
+            } else if (kind == 2) {
+                world.setBlockState(base, Blocks.OBSIDIAN.getDefaultState(), Block.NOTIFY_ALL);
+                BlockPos tip = base.up();
+                if (world.getBlockState(tip).isAir()) {
+                    world.setBlockState(tip, Blocks.POLISHED_BLACKSTONE_BRICK_STAIRS.getDefaultState()
+                            .with(StairsBlock.FACING, facing).with(StairsBlock.HALF, BlockHalf.TOP), Block.NOTIFY_ALL);
+                }
+            } else {
+                // Tallest shard: obsidian base, stair blade and a slab tip.
+                world.setBlockState(base, Blocks.OBSIDIAN.getDefaultState(), Block.NOTIFY_ALL);
+                BlockPos tip = base.up();
+                if (world.getBlockState(tip).isAir()) {
+                    world.setBlockState(tip, Blocks.POLISHED_BLACKSTONE_BRICK_STAIRS.getDefaultState()
+                            .with(StairsBlock.FACING, facing), Block.NOTIFY_ALL);
+                }
+                BlockPos tip2 = base.up(2);
+                if (world.getBlockState(tip2).isAir()) {
+                    world.setBlockState(tip2, Blocks.POLISHED_BLACKSTONE_BRICK_SLAB.getDefaultState()
+                            .with(net.minecraft.block.SlabBlock.TYPE, net.minecraft.block.enums.SlabType.TOP), Block.NOTIFY_ALL);
+                }
+            }
+            placed++;
+        }
     }
 
     /** Finds soil/stone beneath vegetation and built objects, not the trunk/canopy top. */
@@ -808,10 +1152,10 @@ public final class StoryCampaign {
         // are valid destinations; lava and unsafe shorelines are excluded.
         BlockPos landing = null;
         boolean waterLanding = false;
-        // Keep synchronous terrain sampling bounded: the old 1024-attempt loop
-        // could load/generate hundreds of distant chunks during a single server tick.
-        // Sampling 96 independent annulus points is ample while capping worldgen work.
-        for (int attempt = 0; attempt < 96 && landing == null; attempt++) {
+        // Keep synchronous terrain sampling bounded: loading distant chunks during
+        // one server tick causes visible freezes and "chunks not loading" on clients.
+        // 20 attempts is enough for a random annulus and keeps worldgen work small.
+        for (int attempt = 0; attempt < 20 && landing == null; attempt++) {
             double angle = world.random.nextDouble() * Math.PI * 2.0;
             // Tiny inset so block rounding can never push the landing centre
             // outside the requested 500-800 block annulus.
@@ -823,10 +1167,11 @@ public final class StoryCampaign {
             BlockPos candidate = new BlockPos(x, y, z);
             BlockState ground = world.getBlockState(candidate);
             boolean inWater = ground.getFluidState().isIn(FluidTags.WATER);
-            if (ground.isAir() || (!ground.getFluidState().isEmpty() && !inWater)
+            if (ground.isAir() || !ground.getFluidState().isEmpty()
                     || ground.hasBlockEntity() || ground.isOf(Blocks.BEDROCK) || ground.isOf(Blocks.BARRIER)) continue;
             if (!world.getBlockState(candidate.up()).getFluidState().isEmpty()
                     || !world.getBlockState(candidate.up(2)).getFluidState().isEmpty()) continue;
+            if (inWater) continue; // never land in water
             boolean clearOfPlayers = true;
             for (ServerPlayerEntity player : server.getPlayerManager().getPlayerList()) {
                 if (player.getServerWorld() == world && player.squaredDistanceTo(x + 0.5, y + 0.5, z + 0.5)
@@ -835,11 +1180,10 @@ public final class StoryCampaign {
                     break;
                 }
             }
-            boolean safeFootprint = inWater ? isWaterImpactFootprint(world, x, z)
-                    : isCraterFootprintDry(world, x, z);
+            boolean safeFootprint = isCraterFootprintDry(world, x, z);
             if (clearOfPlayers && safeFootprint) {
                 landing = candidate;
-                waterLanding = inWater;
+                waterLanding = false;
             }
         }
         if (landing == null) {
@@ -870,9 +1214,15 @@ public final class StoryCampaign {
         data.putFloat("story_tilt_x", -18.0f + world.random.nextFloat() * 36.0f);
         stack.set(net.minecraft.component.DataComponentTypes.CUSTOM_DATA,
                 net.minecraft.component.type.NbtComponent.of(data));
-        // Fixed high launch plus a controlled ~80-second flight gives players
-        // time to notice the warning and follow the distant smoke trail.
-        double spawnHeight = groundY + 220.0;
+        // Start below the vanilla cloud layer (y=192) so clouds can never hide
+        // the meteor; still high enough to be visible across the sky.
+        double spawnHeight = Math.min(groundY + 220.0, 187.0);
+        // On very high terrain keep a small gap above the ground, but still
+        // prefer staying below the cloud layer whenever the terrain allows it.
+        if (spawnHeight < groundY + 24.0) {
+            spawnHeight = Math.min(groundY + 24.0, 188.0);
+            if (spawnHeight < groundY + 4.0) spawnHeight = groundY + 4.0;
+        }
         flightStart = new Vec3d(x, spawnHeight, z);
         flightTarget = new Vec3d(landing.getX() + 0.5, groundY, landing.getZ() + 0.5);
         flightTicks = 0;
@@ -880,6 +1230,10 @@ public final class StoryCampaign {
         fallingCamera.setCustomNameVisible(true);
         fallingCamera.setPickupDelayInfinite();
         fallingCamera.setNeverDespawn();
+        // The flight is scripted: no vanilla gravity, drag or fire may pull the
+        // artifact off its line or destroy it while it passes through terrain.
+        fallingCamera.setNoGravity(true);
+        fallingCamera.setInvulnerable(true);
         fallingVelocityX = (flightTarget.x - flightStart.x) / FLIGHT_DURATION_TICKS;
         fallingVelocityY = (flightTarget.y - flightStart.y) / FLIGHT_DURATION_TICKS;
         fallingVelocityZ = (flightTarget.z - flightStart.z) / FLIGHT_DURATION_TICKS;
@@ -902,15 +1256,184 @@ public final class StoryCampaign {
         StoryCampaign campaign = active;
         if (campaign == null || campaign.server != collector.getServer()
                 || campaign.cameraGranted || !campaign.storyStarted) return;
-        campaign.cameraGranted = true;
-        campaign.storyStarted = false;
-        campaign.startedThisRun = false;
-        campaign.storyCameraPos = null;
-        campaign.storyCameraWorld = null;
-        collector.getServerWorld().setBlockState(cameraPos, Blocks.AIR.getDefaultState(), Block.NOTIFY_ALL);
-        campaign.save();
-        for (ServerPlayerEntity player : campaign.server.getPlayerManager().getPlayerList()) {
-            campaign.grantTo(player);
+        campaign.startCameraCutsceneOrManager(collector.getServerWorld(), cameraPos);
+    }
+
+    public static void beginStoryCameraCutscene(ServerPlayerEntity player, BlockPos cameraPos) {
+        StoryCampaign campaign = active;
+        if (campaign == null || campaign.server != player.getServer()
+                || campaign.cameraGranted || !campaign.storyStarted) return;
+        campaign.startCameraCutsceneOrManager(player.getServerWorld(), cameraPos);
+    }
+
+    private void startCameraCutsceneOrManager(ServerWorld world, BlockPos cameraPos) {
+        if (cameraCutsceneActive || cameraGranted || !storyStarted || MeteorCutsceneManager.isBusy()) return;
+        // Void-copy flow disabled for stability (chunk-loading freeze). Use in-world cutscene.
+        startCameraCutscene(world, cameraPos);
+    }
+
+    public static boolean isCameraCutsceneActive() {
+        return (active != null && active.cameraCutsceneActive) || MeteorCutsceneManager.isBusy();
+    }
+
+    /** True while story items must not be dropped: during the cutscene and shortly after. */
+    public static boolean isStoryItemDropLocked() {
+        StoryCampaign campaign = active;
+        if (campaign == null) return MeteorCutsceneManager.isBusy();
+        return campaign.cameraCutsceneActive || campaign.storyItemDropLockTicks > 0
+                || MeteorCutsceneManager.isBusy();
+    }
+
+    public static void grantAfterMeteorCutscene() {
+        StoryCampaign campaign = active;
+        if (campaign == null || campaign.cameraGranted || !campaign.storyStarted) return;
+        ServerWorld world = campaign.storyCameraWorld;
+        BlockPos pos = campaign.storyCameraPos;
+        if (world == null || pos == null) {
+            // fallback: use any player as collector context
+            if (!campaign.server.getPlayerManager().getPlayerList().isEmpty()) {
+                ServerPlayerEntity any = campaign.server.getPlayerManager().getPlayerList().get(0);
+                campaign.grantStoryCameraToAll(any, any.getServerWorld(), any.getBlockPos());
+            }
+            return;
+        }
+        ServerPlayerEntity collector = campaign.server.getPlayerManager().getPlayerList().isEmpty() ? null : campaign.server.getPlayerManager().getPlayerList().get(0);
+        if (collector != null) {
+            campaign.grantStoryCameraToAll(collector, world, pos);
+        }
+    }
+
+    private void startCameraCutscene(ServerWorld world, BlockPos cameraPos) {
+        if (cameraCutsceneActive || cameraGranted || !storyStarted) return;
+        if (MeteorCutsceneManager.isBusy()) return;
+        cameraCutsceneActive = true;
+        cameraCutsceneTicks = 0;
+        cameraCutsceneWorld = world;
+        cameraCutscenePos = cameraPos.toImmutable();
+        cameraCutsceneCameraRemoved = false;
+        cameraCutsceneTeleported = false;
+
+        // Fade to black first ("fade_in" darkens the screen). Teleport + cutscene
+        // packets are sent a few ticks later, while the screen is already dark.
+        sendCinematicFade("fade_in", 10);
+        world.playSound(null, cameraPos, SoundEvents.BLOCK_AMETHYST_BLOCK_CHIME,
+                SoundCategory.PLAYERS, 0.9f, 0.9f);
+    }
+
+    /** Teleports every online player to the crater and starts the shared timeline. */
+    private void teleportCutscenePlayers() {
+        ServerWorld world = cameraCutsceneWorld;
+        BlockPos cameraPos = cameraCutscenePos;
+        if (world == null || cameraPos == null) return;
+
+        java.util.List<ServerPlayerEntity> players = new ArrayList<>(server.getPlayerManager().getPlayerList());
+        for (int i = 0; i < players.size(); i++) {
+            ServerPlayerEntity player = players.get(i);
+            Vec3d spot = cutsceneSpot(world, cameraPos, i, players.size());
+            float yaw = (float) Math.toDegrees(Math.atan2(-(cameraPos.getX() + 0.5 - spot.x),
+                    (cameraPos.getZ() + 0.5 - spot.z)));
+            if (player.getServerWorld() != world) {
+                player.teleport(world, spot.x, spot.y, spot.z, yaw, 10.0f);
+            } else {
+                player.requestTeleport(spot.x, spot.y, spot.z);
+                player.setYaw(yaw);
+                player.setBodyYaw(yaw);
+                player.setHeadYaw(yaw);
+                player.setPitch(10.0f);
+            }
+            player.fallDistance = 0.0f;
+            player.setVelocity(Vec3d.ZERO);
+        }
+
+        NbtCompound data = new NbtCompound();
+        data.putInt("x", cameraPos.getX());
+        data.putInt("y", cameraPos.getY());
+        data.putInt("z", cameraPos.getZ());
+        data.putInt("duration", 220);
+        for (ServerPlayerEntity player : server.getPlayerManager().getPlayerList()) {
+            net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.send(player,
+                    ru.polaroid.story.network.PolaroidPackets.s2c("story_camera_cutscene", data));
+        }
+        // Fade back in from black ("fade_out" lightens the screen).
+        sendCinematicFade("fade_out", 10);
+    }
+
+    private void sendCinematicFade(String mode, int durationTicks) {
+        NbtCompound data = new NbtCompound();
+        data.putString("mode", mode);
+        data.putInt("duration", durationTicks);
+        ru.polaroid.story.network.PolaroidPackets.S2C packet =
+                ru.polaroid.story.network.PolaroidPackets.s2c("cutscene_cinematic", data);
+        for (ServerPlayerEntity player : server.getPlayerManager().getPlayerList()) {
+            net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.send(player, packet);
+        }
+    }
+
+    private Vec3d cutsceneSpot(ServerWorld world, BlockPos cameraPos, int index, int total) {
+        // Place players on opposite sides so they approach from different directions.
+        double[] angles = new double[] { Math.PI / 2.0, -Math.PI / 2.0, 0.0, Math.PI };
+        double angle = angles[index % angles.length];
+        double radius = 4.6; // same distance so they arrive together
+        for (int attempt = 0; attempt < 10; attempt++) {
+            double r = radius + attempt * 0.3;
+            int x = MathHelper.floor(cameraPos.getX() + 0.5 + Math.cos(angle) * r);
+            int z = MathHelper.floor(cameraPos.getZ() + 0.5 + Math.sin(angle) * r);
+            int y = world.getTopY(Heightmap.Type.MOTION_BLOCKING_NO_LEAVES, x, z);
+            BlockPos floor = new BlockPos(x, y - 1, z);
+            BlockState state = world.getBlockState(floor);
+            if (!state.isAir() && state.getFluidState().isEmpty()) {
+                return new Vec3d(x + 0.5, y, z + 0.5);
+            }
+        }
+        // Fallback: opposite sides at fixed offsets.
+        if (index % 2 == 0) return new Vec3d(cameraPos.getX() + 0.5, cameraPos.getY() + 1.0, cameraPos.getZ() + 4.5);
+        return new Vec3d(cameraPos.getX() + 0.5, cameraPos.getY() + 1.0, cameraPos.getZ() - 3.5);
+    }
+
+    private void finishCameraCutscene() {
+        if (!cameraCutsceneActive) return;
+        ServerWorld world = cameraCutsceneWorld;
+        BlockPos pos = cameraCutscenePos;
+        cameraCutsceneActive = false;
+        cameraCutsceneTicks = 0;
+        cameraCutsceneWorld = null;
+        cameraCutscenePos = null;
+        cameraCutsceneCameraRemoved = false;
+        cameraCutsceneTeleported = false;
+        // Keep the freshly granted story items protected for a few seconds.
+        storyItemDropLockTicks = 100;
+        // Fade smoothly back from black instead of snapping the overlay away.
+        sendCinematicFade("fade_out", 12);
+        if (world == null || pos == null) return;
+        // Use any online player as the collector context for messaging.
+        ServerPlayerEntity collector = null;
+        for (ServerPlayerEntity player : server.getPlayerManager().getPlayerList()) {
+            if (player.getServerWorld() == world) {
+                collector = player;
+                break;
+            }
+        }
+        if (collector == null && !server.getPlayerManager().getPlayerList().isEmpty()) {
+            collector = server.getPlayerManager().getPlayerList().get(0);
+        }
+        if (collector != null) {
+            grantStoryCameraToAll(collector, world, pos);
+        }
+    }
+
+    private void grantStoryCameraToAll(ServerPlayerEntity collector, ServerWorld world, BlockPos cameraPos) {
+        if (cameraGranted || !storyStarted) return;
+        cameraGranted = true;
+        storyStarted = false;
+        startedThisRun = false;
+        storyCameraPos = null;
+        storyCameraWorld = null;
+        if (world.getBlockState(cameraPos).isOf(ModBlocks.STORY_CAMERA)) {
+            world.setBlockState(cameraPos, Blocks.AIR.getDefaultState(), Block.NOTIFY_ALL);
+        }
+        save();
+        for (ServerPlayerEntity player : server.getPlayerManager().getPlayerList()) {
+            grantTo(player);
             // Shared pickup presentation: each client displays the camera model in
             // the same centered floating-item animation, not the vanilla totem sprite.
             net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.send(player,
@@ -920,8 +1443,8 @@ public final class StoryCampaign {
                             : collector.getGameProfile().getName() + " поднял камеру. История начинается…")
                     .formatted(Formatting.GOLD), true);
         }
-        collector.getServerWorld().playSound(null, collector.getX(), collector.getY(), collector.getZ(),
-                SoundEvents.ENTITY_EXPERIENCE_ORB_PICKUP, SoundCategory.PLAYERS, 1.5f, 1.2f);
+        world.playSound(null, cameraPos, SoundEvents.ENTITY_EXPERIENCE_ORB_PICKUP,
+                SoundCategory.PLAYERS, 1.5f, 1.2f);
     }
 
     private void grantTo(ServerPlayerEntity player) {

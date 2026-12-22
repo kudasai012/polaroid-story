@@ -6,8 +6,8 @@ package ru.polaroid.story;
  * overlaps the excavated bowl, and sparse ejecta clods with a few radial rays.
  */
 public final class CraterGeometry {
-    public static final int BOWL_RADIUS = 10;
-    public static final int RIM_RADIUS = 12;
+    public static final int BOWL_RADIUS = 8;
+    public static final int RIM_RADIUS = 10;
     /** Furthest block from the centre that may still receive ejecta. */
     public static final int DEBRIS_RADIUS = RIM_RADIUS + 3;
     public static final int MAX_DEPTH = 5;

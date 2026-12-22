@@ -11,6 +11,7 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import ru.polaroid.story.client.CapturePresentationClient;
 import ru.polaroid.story.client.PhotoClient;
+import ru.polaroid.story.client.StoryCutsceneClient;
 
 @Mixin(Mouse.class)
 public abstract class MouseMixin {
@@ -23,6 +24,7 @@ public abstract class MouseMixin {
     )
     private void polaroid$rotateLensInsteadOfPlayer(ClientPlayerEntity player,
                                                      double cursorDeltaX, double cursorDeltaY) {
+        if (StoryCutsceneClient.isActive()) return;
         if (!PhotoClient.rotateCamera(player, cursorDeltaX, cursorDeltaY)) {
             player.changeLookDirection(cursorDeltaX, cursorDeltaY);
         }
@@ -32,11 +34,23 @@ public abstract class MouseMixin {
     private void polaroid$openAlbumFromPocketTab(long window, int button, int action, int modifiers,
                                                   CallbackInfo ci) {
         MinecraftClient client = MinecraftClient.getInstance();
+        if (StoryCutsceneClient.isActive()) {
+            ci.cancel();
+            return;
+        }
         if (window != client.getWindow().getHandle() || button != GLFW.GLFW_MOUSE_BUTTON_1
                 || action != GLFW.GLFW_PRESS) return;
         double x = client.mouse.getX() * client.getWindow().getScaledWidth() / client.getWindow().getWidth();
         double y = client.mouse.getY() * client.getWindow().getScaledHeight() / client.getWindow().getHeight();
         if (CapturePresentationClient.handleAlbumClick(client, x, y)) ci.cancel();
+    }
+
+    @Inject(method = "onMouseScroll", at = @At("HEAD"), cancellable = true)
+    private void polaroid$blockScrollDuringCutscene(long window, double horizontal, double vertical, CallbackInfo ci) {
+        if (StoryCutsceneClient.isActive()) {
+            // No hotbar cycling with the wheel while the cinematic plays.
+            ci.cancel();
+        }
     }
 
     @Inject(method = "onMouseScroll", at = @At("HEAD"), cancellable = true)

@@ -60,13 +60,28 @@ public final class PhotoClient {
     private static final Map<UUID, Long> AWAITING_STORE = new HashMap<>();
     private static final Map<UUID, CameraPose> CAMERA_POSES = new HashMap<>();
     private static final Map<UUID, ArmAngles> CAMERA_ARM_ANGLES = new HashMap<>();
+    /** Grace window after the pickup cutscene during which stray clicks may not open the viewfinder. */
+    private static final long POST_CUTSCENE_OPEN_BLOCK_MS = 650L;
+    private static long cameraOpenBlockedUntilMs;
 
     private PhotoClient() {}
+
+    /** Blocks the viewfinder for the given time (e.g. right after a cutscene swallowed a click). */
+    public static void blockCameraOpen(long millis) {
+        cameraOpenBlockedUntilMs = Math.max(cameraOpenBlockedUntilMs, System.currentTimeMillis() + millis);
+    }
+
+    public static boolean isCameraOpenBlocked() {
+        return System.currentTimeMillis() < cameraOpenBlockedUntilMs;
+    }
 
     /** RMB opens the outward-body/inward-lens selfie viewfinder; Esc closes it. */
     public static void startCapture(Hand requestedHand) {
         MinecraftClient client = MinecraftClient.getInstance();
         if (client.player == null || client.world == null) return;
+        // Never let a click that was held/queued across the pickup cutscene open
+        // the viewfinder the moment the cinematic releases the mouse.
+        if (StoryCutsceneClient.isActive() || isCameraOpenBlocked()) return;
         if (session != null) {
             finishSession(session);
             return;
@@ -842,6 +857,7 @@ public final class PhotoClient {
         PENDING_REVEALS.clear();
         CAMERA_POSES.clear();
         CAMERA_ARM_ANGLES.clear();
+        cameraOpenBlockedUntilMs = 0L;
     }
 
     /** Handles Escape before vanilla opens the pause menu. */

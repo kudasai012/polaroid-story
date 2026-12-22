@@ -8,8 +8,10 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import ru.polaroid.story.client.CapturePresentationClient;
+import ru.polaroid.story.client.CutsceneCinematicClient;
 import ru.polaroid.story.client.PhotoClient;
 import ru.polaroid.story.client.PreviewClient;
+import ru.polaroid.story.client.StoryCutsceneClient;
 
 @Mixin(InGameHud.class)
 public abstract class InGameHudMixin {
@@ -18,25 +20,26 @@ public abstract class InGameHudMixin {
         PhotoClient.renderOverlay(context);
         PreviewClient.renderOverlay(context);
         CapturePresentationClient.render(context);
+        CutsceneCinematicClient.renderOverlay(context);
     }
 
     @Inject(method = "renderMainHud", at = @At("HEAD"), cancellable = true)
     private void polaroid$hideMainHud(DrawContext context, RenderTickCounter tickCounter, CallbackInfo ci) {
-        if (PhotoClient.isViewfinderActive()) ci.cancel();
+        if (PhotoClient.isViewfinderActive() || StoryCutsceneClient.shouldHideHud() || CutsceneCinematicClient.shouldHideHud()) ci.cancel();
     }
 
     @Inject(method = "renderCrosshair", at = @At("HEAD"), cancellable = true)
     private void polaroid$hideCrosshair(DrawContext context, RenderTickCounter tickCounter, CallbackInfo ci) {
-        if (PhotoClient.isViewfinderActive()) ci.cancel();
+        if (PhotoClient.isViewfinderActive() || StoryCutsceneClient.shouldHideHud() || CutsceneCinematicClient.shouldHideHud()) ci.cancel();
     }
 
     @Inject(method = "renderExperienceLevel", at = @At("HEAD"), cancellable = true)
     private void polaroid$hideExperienceLevel(DrawContext context, RenderTickCounter tickCounter, CallbackInfo ci) {
-        if (PhotoClient.isViewfinderActive()) ci.cancel();
+        if (PhotoClient.isViewfinderActive() || StoryCutsceneClient.shouldHideHud() || CutsceneCinematicClient.shouldHideHud()) ci.cancel();
     }
 
     @Inject(method = "renderSpyglassOverlay", at = @At("HEAD"), cancellable = true)
     private void polaroid$hideSpyglassOverlay(DrawContext context, float scale, CallbackInfo ci) {
-        if (PhotoClient.isViewfinderActive()) ci.cancel();
+        if (PhotoClient.isViewfinderActive() || StoryCutsceneClient.shouldHideHud() || CutsceneCinematicClient.shouldHideHud()) ci.cancel();
     }
 }

@@ -14,6 +14,10 @@ import org.joml.Quaternionf;
 import ru.polaroid.story.ModItems;
 import ru.polaroid.story.PocketInventoryAccess;
 
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
 /**
  * Renders the detailed camera-world model as a back-mounted pack while the
  * camera sits in one of the two pocket cells. Running as a FeatureRenderer
@@ -22,6 +26,18 @@ import ru.polaroid.story.PocketInventoryAccess;
  */
 public final class PocketCameraBackpackFeature extends FeatureRenderer<
         AbstractClientPlayerEntity, PlayerEntityModel<AbstractClientPlayerEntity>> {
+    private static final Set<UUID> REMOTE_BACKPACKS = ConcurrentHashMap.newKeySet();
+
+    public static void setRemoteBackpack(UUID playerId, boolean hasCamera) {
+        if (playerId == null) return;
+        if (hasCamera) REMOTE_BACKPACKS.add(playerId);
+        else REMOTE_BACKPACKS.remove(playerId);
+    }
+
+    public static void clear() {
+        REMOTE_BACKPACKS.clear();
+    }
+
     public PocketCameraBackpackFeature(
             FeatureRendererContext<AbstractClientPlayerEntity, PlayerEntityModel<AbstractClientPlayerEntity>> context) {
         super(context);
@@ -38,6 +54,14 @@ public final class PocketCameraBackpackFeature extends FeatureRenderer<
             if (pockets.getStack(i).isOf(ModItems.CAMERA)) {
                 camera = pockets.getStack(i);
                 break;
+            }
+        }
+        // Remote players don't have synced pocket inventory contents; use server sync.
+        if (camera.isEmpty()) {
+            MinecraftClient client = MinecraftClient.getInstance();
+            boolean local = client.player != null && client.player.getUuid().equals(player.getUuid());
+            if (!local && REMOTE_BACKPACKS.contains(player.getUuid())) {
+                camera = new ItemStack(ModItems.CAMERA);
             }
         }
         if (camera.isEmpty()) return;

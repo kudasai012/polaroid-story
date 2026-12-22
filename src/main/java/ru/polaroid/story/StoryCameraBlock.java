@@ -19,7 +19,7 @@ public final class StoryCameraBlock extends Block {
                                  BlockHitResult hit) {
         if (world.isClient) return ActionResult.SUCCESS;
         if (player instanceof net.minecraft.server.network.ServerPlayerEntity serverPlayer) {
-            StoryCampaign.claimStoryCamera(serverPlayer, pos);
+            StoryCampaign.beginStoryCameraCutscene(serverPlayer, pos);
         }
         return ActionResult.CONSUME;
     }

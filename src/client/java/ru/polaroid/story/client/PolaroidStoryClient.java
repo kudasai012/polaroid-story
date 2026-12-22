@@ -40,14 +40,23 @@ public final class PolaroidStoryClient implements ClientModInitializer {
             while (albumKey.wasPressed()) PhotoClient.openAlbum();
             PhotoClient.tick(client);
             PreviewClient.tick(client);
+            StoryCutsceneClient.tick(client);
+            CutsceneCinematicClient.tick(client);
         });
 
         UseItemCallback.EVENT.register((player, world, hand) -> {
             ItemStack stack = player.getStackInHand(hand);
             MinecraftClient client = MinecraftClient.getInstance();
             if (world.isClient && player == client.player) {
-                if (stack.isOf(ModItems.CAMERA)) PhotoClient.startCapture(hand);
-                else if (stack.isOf(ModItems.ALBUM)) PhotoClient.openAlbum();
+                if (stack.isOf(ModItems.CAMERA)) {
+                    // Clicks from before/during the pickup cutscene must not open the
+                    // viewfinder once the cinematic ends and the camera is in hand.
+                    if (!StoryCutsceneClient.isActive() && !PhotoClient.isCameraOpenBlocked()) {
+                        PhotoClient.startCapture(hand);
+                    }
+                } else if (stack.isOf(ModItems.ALBUM)) {
+                    PhotoClient.openAlbum();
+                }
             }
             return TypedActionResult.pass(stack);
         });
@@ -67,8 +76,23 @@ public final class PolaroidStoryClient implements ClientModInitializer {
                 case "reveal" -> PhotoClient.revealToClient(data.getUuid("id"));
                 case "portfolio_state" -> AlbumClient.setPortfolioUnlocked(data.getBoolean("unlocked"));
                 case "achievement" -> FriendAchievementClient.receive(data);
-                case "story_camera_pickup" -> MinecraftClient.getInstance().execute(() ->
-                        MinecraftClient.getInstance().gameRenderer.showFloatingItem(new ItemStack(ModItems.CAMERA)));
+                case "story_camera_cutscene" -> MinecraftClient.getInstance().execute(() ->
+                        StoryCutsceneClient.start(new net.minecraft.util.math.BlockPos(
+                                data.getInt("x"), data.getInt("y"), data.getInt("z")),
+                                data.contains("duration") ? data.getInt("duration") : 140));
+                case "pocket_backpack" -> MinecraftClient.getInstance().execute(() -> {
+                    if (data.containsUuid("player")) {
+                        PocketCameraBackpackFeature.setRemoteBackpack(data.getUuid("player"), data.getBoolean("hasCamera"));
+                    }
+                });
+                case "screen_shake" -> MinecraftClient.getInstance().execute(() ->
+                        ScreenShakeClient.shake(data.getFloat("intensity"), data.getInt("duration")));
+                case "cutscene_cinematic" -> MinecraftClient.getInstance().execute(() ->
+                        CutsceneCinematicClient.handlePacket(data));
+                case "story_camera_pickup" -> MinecraftClient.getInstance().execute(() -> {
+                    StoryCutsceneClient.clear();
+                    MinecraftClient.getInstance().gameRenderer.showFloatingItem(new ItemStack(ModItems.CAMERA));
+                });
                 default -> PolaroidStoryMod.LOGGER.warn("Unknown client action: {}", packet.action());
             }
         });
@@ -79,6 +103,10 @@ public final class PolaroidStoryClient implements ClientModInitializer {
             PreviewClient.clear();
             CapturePresentationClient.clear();
             AlbumClient.clear();
+            StoryCutsceneClient.clear();
+            PocketCameraBackpackFeature.clear();
+            ScreenShakeClient.clear();
+            CutsceneCinematicClient.clear();
         });
     }
 }
