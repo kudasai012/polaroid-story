@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "ru.polaroid.story.client.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["CameraMixin", "ChatScreenMixin", "ClientPlayerEntityMixin", "EntityRendererMixin", "EntityNameTagMixin", "GameRendererMixin", "HandledScreenMixin", "HeldItemRendererMixin", "InGameHudMixin", "ItemRendererMixin", "KeyboardMixin", "LivingEntityRendererInvoker", "LivingEntityRendererMixin", "MinecraftClientMixin", "MouseMixin", "PlayerEntityModelMixin", "PocketCameraRenderMixin", "ScreenMixin", "StoryArtifactRenderMixin", "TextFieldWidgetMixin", "WorldRendererMixin"],
+  "injectors": { "defaultRequire": 1 }
+}

@@ -1,0 +1,23 @@
+{
+  "parent": "polaroid_story:story/first_photo",
+  "display": {
+    "icon": {
+      "id": "minecraft:red_bed"
+    },
+    "title": {
+      "translate": "advancement.polaroid_story.sweet_dreams.title"
+    },
+    "description": {
+      "translate": "advancement.polaroid_story.sweet_dreams.description"
+    },
+    "frame": "challenge",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": false
+  },
+  "criteria": {
+    "sleep_together": {
+      "trigger": "minecraft:impossible"
+    }
+  }
+}

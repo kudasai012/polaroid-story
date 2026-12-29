@@ -1,0 +1,13 @@
+{
+  "item.polaroid_story.camera": "Instant Print Camera",
+  "item.polaroid_story.album": "Shared Photo Album",
+  "key.polaroid_story.album": "Open photo album",
+  "key.polaroid_story.skill_tree": "Open story path tree",
+  "category.polaroid_story": "Polaroid Story",
+  "advancement.polaroid_story.first_photo.title": "Are We Friends?",
+  "advancement.polaroid_story.first_photo.description": "Your first shared photograph begins the story.",
+  "advancement.polaroid_story.portfolio.title": "Personal Portfolio",
+  "advancement.polaroid_story.portfolio.description": "Unlock a place for your private photographs.",
+  "advancement.polaroid_story.sweet_dreams.title": "Quiet Night",
+  "advancement.polaroid_story.sweet_dreams.description": "Fall asleep side by side and keep the moment in your album."
+}

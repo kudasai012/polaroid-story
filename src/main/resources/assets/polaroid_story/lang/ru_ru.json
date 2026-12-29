@@ -1,0 +1,13 @@
+{
+  "item.polaroid_story.camera": "Фотоаппарат моментальной печати",
+  "item.polaroid_story.album": "Общий фотоальбом",
+  "key.polaroid_story.album": "Открыть фотоальбом",
+  "key.polaroid_story.skill_tree": "Открыть древо пути",
+  "category.polaroid_story": "Polaroid Story",
+  "advancement.polaroid_story.first_photo.title": "Мы друзья?",
+  "advancement.polaroid_story.first_photo.description": "Первый общий снимок начинает вашу историю.",
+  "advancement.polaroid_story.portfolio.title": "Личное портфолио",
+  "advancement.polaroid_story.portfolio.description": "Откройте место для личных фотографий.",
+  "advancement.polaroid_story.sweet_dreams.title": "Тихая ночь",
+  "advancement.polaroid_story.sweet_dreams.description": "Усните рядом и сохраните этот момент в альбоме."
+}

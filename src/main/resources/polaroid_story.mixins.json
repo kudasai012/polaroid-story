@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "ru.polaroid.story.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": ["LivingEntityCutsceneMixin", "MobEntitySleepStealthMixin", "PlayerPocketInventoryMixin", "PlayerScreenHandlerPocketMixin", "ScreenHandlerInvoker", "ServerPlayerDropMixin", "ServerPlayerPocketMixin", "ServerWorldSleepMixin"],
+  "injectors": { "defaultRequire": 1 }
+}

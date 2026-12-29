@@ -1,0 +1,5 @@
+{
+  "variants": {
+    "": { "model": "polaroid_story:block/story_camera" }
+  }
+}
